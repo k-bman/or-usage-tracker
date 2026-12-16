@@ -59,6 +59,7 @@ class Config:
     DARK_THEME_KEY = "dark_theme"
     USE_24H_KEY = "use_24h_clock"
     START_HIDDEN_KEY = "start_hidden"
+    TRACK_FREE_KEY = "track_free_requests"
 
     _VALIDATORS = {
         FREE_LIMIT_KEY: lambda v: _coerce_int(v, minimum=0),
@@ -68,6 +69,7 @@ class Config:
         DARK_THEME_KEY: _coerce_bool,
         USE_24H_KEY: _coerce_bool,
         START_HIDDEN_KEY: _coerce_bool,
+        TRACK_FREE_KEY: _coerce_bool,
     }
 
     def __init__(self, path: Path = CONFIG_FILE):
@@ -82,6 +84,7 @@ class Config:
             self.DARK_THEME_KEY: True,
             self.USE_24H_KEY: False,
             self.START_HIDDEN_KEY: DEFAULT_START_HIDDEN,
+            self.TRACK_FREE_KEY: True,
         }
 
     def load(self):
@@ -174,6 +177,15 @@ class Config:
     @start_hidden.setter
     def start_hidden(self, value: bool):
         self._data[self.START_HIDDEN_KEY] = value
+
+    @property
+    def track_free_requests(self) -> bool:
+        """Whether to show free-model quota and free-request counts."""
+        return self._data[self.TRACK_FREE_KEY]
+
+    @track_free_requests.setter
+    def track_free_requests(self, value: bool):
+        self._data[self.TRACK_FREE_KEY] = value
 
 
 def load_config() -> Config:

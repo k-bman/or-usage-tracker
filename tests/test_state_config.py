@@ -121,13 +121,34 @@ class TestConfigValidation(unittest.TestCase):
             "dark_theme": "yes",
             "use_24h_clock": 1,
             "start_hidden": "yes",
+            "track_free_requests": "yes",
             "free_model_daily_limit": "x",
         })
         self.assertEqual(cfg.api_base_url, "https://openrouter.ai/api/v1")
         self.assertIs(cfg.dark_theme, True)
         self.assertIs(cfg.use_24h_clock, False)
         self.assertIs(cfg.start_hidden, False)
+        self.assertIs(cfg.track_free_requests, True)
         self.assertEqual(cfg.free_model_daily_limit, 1000)
+
+    def test_track_free_requests_defaults_on(self):
+        cfg = self._write({})
+        self.assertIs(cfg.track_free_requests, True)
+
+    def test_track_free_requests_round_trips(self):
+        cfg = self._write({"track_free_requests": False})
+        self.assertIs(cfg.track_free_requests, False)
+
+        tmpdir = tempfile.mkdtemp()
+        path = Path(tmpdir) / "config.json"
+        cfg = Config(path=path)
+        cfg.track_free_requests = False
+        cfg.save()
+        self.assertIs(Config(path=path).load().track_free_requests, False)
+
+        cfg.track_free_requests = True
+        cfg.save()
+        self.assertIs(Config(path=path).load().track_free_requests, True)
 
     def test_start_hidden_defaults_off(self):
         cfg = self._write({})

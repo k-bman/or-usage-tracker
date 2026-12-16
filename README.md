@@ -39,7 +39,7 @@ virtualenv, the config and, when you confirm the prompt, the stored API key).
 
 ## Features
 
-- **Free-model quota tracking**: See how many of your daily free-model requests are used / remaining / limit
+- **Free-model quota tracking**: See how many of your daily free-model requests are used / remaining / limit — or turn it off if you only use paid models
 - **Daily usage summary**: Spending
 - **System tray icon**: Live dot colored by quota state (green/amber/red) with the numbers in its tooltip
 - **Close to tray**: Closing the window hides it and keeps background refresh running; quit from the tray menu or Ctrl+Q
@@ -359,6 +359,7 @@ Configurable options (in Settings):
 |---------|---------|-------------|
 | API Key | (none) | Your OpenRouter API key |
 | Refresh interval | 10 minutes | How often to auto-refresh usage data |
+| Track free model requests | On | Show free-model quota and free-request counts (hide for paid-only usage) |
 | Dark theme | On | Enable dark color scheme |
 | 24-hour clock | Off | Use 24-hour time format for "Last Updated" |
 | Start hidden in tray | Off | Start in the system tray instead of opening the window (ignored when no tray is available) |
@@ -369,8 +370,8 @@ Settings are saved automatically when you click **Apply**, and persist between s
 
 The main window shows:
 
-- **Free Model Requests**: A progress bar with remaining count and used/total ratio (e.g., "750 remaining", "(250 / 1,000)")
-- **Requests today / Tokens**: total requests, free requests, and total tokens
+- **Free Model Requests**: A progress bar with remaining count and used/total ratio (e.g., "750 remaining", "(250 / 1,000)"). Hidden when **Track free model requests** is disabled, and the window shrinks to fit the remaining stats.
+- **Requests today / Tokens**: total requests, free requests, and total tokens (free-request count omitted when tracking is disabled)
 - **Spending Today**: USD cost of today's usage
 - **Credits remaining**: lifetime credits minus lifetime usage, when available
 - **Updated**: Time of last successful fetch (12-hour by default; 24-hour when enabled)

@@ -185,6 +185,132 @@ class TestContentDisplay:
         assert not main_window._stat_credits_label.isHidden()
         assert main_window._stat_credits_label.text() == "Credits remaining: $74.50"
 
+    def test_track_free_disabled_hides_quota_and_free_count(
+        self, main_window, state
+    ):
+        state._config.track_free_requests = False
+        summary = UsageSummary(
+            date="2024-01-15",
+            free_quota=FreeModelQuota(limit=1000, used=250, remaining=750),
+            daily_usage=DailyUsage(
+                date="2024-01-15",
+                free_requests=16,
+                total_requests=10,
+                total_tokens=1234,
+                spending=0.25,
+            ),
+            total_credits=100.0,
+            total_usage=25.5,
+            fetched_at=None,
+        )
+        main_window._show_usage(summary)
+        assert main_window._quota_card.isHidden()
+        usage_text = main_window._stat_usage_label.text()
+        assert "Requests today: 10" in usage_text
+        assert "Tokens: 1,234" in usage_text
+        assert "free" not in usage_text
+
+    def test_track_free_enabled_shows_quota_and_free_count(
+        self, main_window, state
+    ):
+        state._config.track_free_requests = True
+        summary = UsageSummary(
+            date="2024-01-15",
+            free_quota=FreeModelQuota(limit=1000, used=250, remaining=750),
+            daily_usage=DailyUsage(
+                date="2024-01-15",
+                free_requests=16,
+                total_requests=10,
+                total_tokens=1234,
+                spending=0.25,
+            ),
+            fetched_at=None,
+        )
+        main_window._show_usage(summary)
+        assert not main_window._quota_card.isHidden()
+        usage_text = main_window._stat_usage_label.text()
+        assert "16 free" in usage_text
+
+    def test_track_free_disabled_layout_fits_at_minimum_size(
+        self, main_window, state
+    ):
+        state._config.track_free_requests = False
+        main_window._show_usage(
+            UsageSummary(
+                date="2024-01-15",
+                free_quota=FreeModelQuota(
+                    limit=1000, used=250, remaining=750),
+                daily_usage=DailyUsage(
+                    date="2024-01-15",
+                    free_requests=16,
+                    total_requests=10,
+                    total_tokens=1234,
+                    spending=0.25,
+                ),
+                fetched_at=None,
+            )
+        )
+        main_window._switch_to_view("content")
+        main_window.resize(
+            main_window.minimumWidth(), main_window.minimumHeight())
+        QApplication.processEvents()
+        assert main_window._content.layout().sizeHint().height() <= (
+            main_window._stack.height()
+        )
+        # Larger views still get a usable minimum height if needed.
+        main_window._switch_to_view("no_credentials")
+        assert main_window.minimumHeight() == 260
+        main_window._switch_to_view("content")
+        assert main_window.minimumHeight() < 260
+
+    def test_track_free_disabled_shrinks_window_keeping_row_spacing(
+        self, main_window, state
+    ):
+        summary = UsageSummary(
+            date="2024-01-15",
+            free_quota=FreeModelQuota(limit=1000, used=250, remaining=750),
+            daily_usage=DailyUsage(
+                date="2024-01-15",
+                free_requests=16,
+                total_requests=10,
+                total_tokens=1234,
+                spending=0.25,
+            ),
+            fetched_at=None,
+        )
+        main_window._switch_to_view("content")
+        main_window._show_usage(summary)
+        QApplication.processEvents()
+        on_height = main_window.height()
+        on_gap = (
+            main_window._stat_spending_label.geometry().top()
+            - main_window._stat_usage_label.geometry().top()
+        )
+        on_stat_geometry = main_window._stat_usage_label.geometry().getRect()
+        on_spending_geometry = (
+            main_window._stat_spending_label.geometry().getRect())
+
+        state._config.track_free_requests = False
+        main_window._show_usage(summary)
+        QApplication.processEvents()
+        assert main_window.height() < on_height
+        assert main_window.minimumHeight() < 260
+        off_gap = (
+            main_window._stat_spending_label.geometry().top()
+            - main_window._stat_usage_label.geometry().top()
+        )
+        assert off_gap == on_gap
+
+        state._config.track_free_requests = True
+        main_window._show_usage(summary)
+        QApplication.processEvents()
+        assert main_window.height() == on_height
+        assert main_window.minimumHeight() == 260
+        assert main_window._stat_usage_label.geometry().getRect() == (
+            on_stat_geometry)
+        assert main_window._stat_spending_label.geometry().getRect() == (
+            on_spending_geometry)
+
     def test_bottom_stats_are_stacked_vertically(self, main_window):
         """Footer lines must not collide at the minimum window width."""
         summary = UsageSummary(
@@ -332,6 +458,26 @@ class TestSettingsDialog:
 
     def test_has_key_entry(self, settings_dialog):
         assert hasattr(settings_dialog, "_key_entry")
+
+    def test_has_track_free_switch(self, settings_dialog):
+        assert hasattr(settings_dialog, "_track_free_switch")
+        assert settings_dialog._track_free_switch.isChecked() is True
+
+    def test_track_free_switch_matches_config(self, main_window, state):
+        state._config.track_free_requests = False
+        dialog = SettingsDialog(main_window, state)
+        assert dialog._track_free_switch.isChecked() is False
+
+    def test_apply_saves_track_free_setting(
+        self, main_window, state, tmp_path, monkeypatch
+    ):
+        state._config._path = tmp_path / "config.json"
+        monkeypatch.setattr(state, "update_config_and_restart", lambda: None)
+        dialog = SettingsDialog(main_window, state)
+        dialog._track_free_switch.setChecked(False)
+        dialog._on_apply()
+        assert state.config.track_free_requests is False
+        assert Config(path=tmp_path / "config.json").load().track_free_requests is False
 
     def test_dark_switch_state_matches_config(self, settings_dialog, state):
         settings_dialog._config._data["dark_theme"] = True
@@ -544,6 +690,31 @@ class TestTrayPresentation:
 
         tooltip = _tray_tooltip(AppStatus.READY, _summary(spending=1.25))
         assert "$1.25 today" in tooltip
+
+    def test_free_tracking_disabled_hides_quota_tooltip(self, app):
+        from ortracker.app_state import AppStatus
+        from ortracker.gui import _tray_tooltip
+
+        tooltip = _tray_tooltip(
+            AppStatus.READY,
+            _summary(used=850, spending=1.25),
+            track_free=False,
+        )
+        assert "free requests" not in tooltip
+        assert "$1.25 today" in tooltip
+        assert "requests today" in tooltip
+
+    def test_free_tracking_disabled_ignores_quota_color(self, app):
+        from ortracker.app_state import AppStatus
+        from ortracker.gui import _tray_presentation, TRAY_COLOR_NORMAL
+
+        color, tooltip = _tray_presentation(
+            AppStatus.READY,
+            _summary(used=1000),
+            track_free=False,
+        )
+        assert color == TRAY_COLOR_NORMAL
+        assert "free requests" not in tooltip
 
 
 class TestTrayMenu:

@@ -116,7 +116,11 @@ def _tray_pixmap(color: str, size: int = TRAY_ICON_SIZE) -> QPixmap:
     return pixmap
 
 
-def _tray_tooltip(status: AppStatus, summary: Optional[UsageSummary]) -> str:
+def _tray_tooltip(
+    status: AppStatus,
+    summary: Optional[UsageSummary],
+    track_free: bool = True,
+) -> str:
     """Build the tray tooltip for the current state."""
     title = "OR Usage Tracker"
 
@@ -132,9 +136,9 @@ def _tray_tooltip(status: AppStatus, summary: Optional[UsageSummary]) -> str:
     parts = [title]
 
     quota = summary.free_quota
-    if quota is not None and quota.limit:
+    if track_free and quota is not None and quota.limit:
         parts.append(f"{quota.remaining:,} free requests remaining ({quota.used:,} / {quota.limit:,})")
-    elif quota is not None:
+    elif track_free and quota is not None:
         parts.append("No free-request quota reported")
 
     if summary.daily_usage:
@@ -160,19 +164,26 @@ def _credits_remaining(summary: UsageSummary) -> Optional[float]:
     return max(0.0, summary.total_credits - summary.total_usage)
 
 
-def _tray_presentation(status: AppStatus, summary: Optional[UsageSummary]) -> tuple[str, str]:
+def _tray_presentation(
+    status: AppStatus,
+    summary: Optional[UsageSummary],
+    track_free: bool = True,
+) -> tuple[str, str]:
     """Return ``(color, tooltip)`` for the tray icon."""
     if status == AppStatus.ERROR:
-        return TRAY_COLOR_CRITICAL, _tray_tooltip(status, summary)
+        return TRAY_COLOR_CRITICAL, _tray_tooltip(status, summary, track_free)
     if status in (AppStatus.NO_CREDENTIALS, AppStatus.LOADING) or summary is None:
-        return TRAY_COLOR_IDLE, _tray_tooltip(status, summary)
+        return TRAY_COLOR_IDLE, _tray_tooltip(status, summary, track_free)
 
     quota = summary.free_quota
-    if quota is not None and quota.limit:
+    if track_free and quota is not None and quota.limit:
         level = get_quota_warning_level(quota.used, quota.limit)
-        return _tray_color_for_level(level), _tray_tooltip(status, summary)
+        return (
+            _tray_color_for_level(level),
+            _tray_tooltip(status, summary, track_free),
+        )
 
-    return TRAY_COLOR_NORMAL, _tray_tooltip(status, summary)
+    return TRAY_COLOR_NORMAL, _tray_tooltip(status, summary, track_free)
 
 
 def _should_show_window_on_launch(tray_available: bool, start_hidden: bool) -> bool:
@@ -339,10 +350,17 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("OR Usage Tracker")
         self.resize(420, 260)
         self.setMinimumSize(360, 260)
+        self._full_min_height = 260
+        self._free_card_space = 0
+        self._window_height_reduced = False
+        self._track_free_applied = True
+        self._pending_window_geometry = None
+        self._relayout_timer = None
 
         # Ensure the window has proper content margins for GNOME Wayland CSD
         self._build_ui()
         self._setup_shortcuts()
+        self._sync_tracking_layout(initial=True)
 
     def _build_ui(self):
         central = QWidget()
@@ -435,6 +453,120 @@ class MainWindow(QMainWindow):
         }
         if name in view_map:
             self._stack.setCurrentWidget(view_map[name])
+            self._update_window_for_view(name)
+            self._relayout_window()
+
+    def _current_view_name(self) -> str:
+        current = self._stack.currentWidget()
+        for name, widget in (
+            ("loading", self._loading_view),
+            ("error", self._error_view),
+            ("no_credentials", self._no_credentials_view),
+            ("content", self._content),
+        ):
+            if current is widget:
+                return name
+        return ""
+
+    def _measure_free_card_space(self, initial: bool = False) -> int:
+        """Measure the vertical space taken by the free quota card."""
+        spacing = self._content.layout().spacing()
+        was_hidden = self._quota_card.isHidden()
+        if was_hidden:
+            self._quota_card.setVisible(True)
+        if initial or self._stack.currentWidget() is not self._content:
+            self._content.resize(
+                max(1, self.width()),
+                max(1, self.height() - self._header_bar.height()),
+            )
+            self._content.layout().invalidate()
+        self._content.layout().activate()
+        space = self._quota_card.height() + spacing
+        if was_hidden:
+            self._quota_card.setVisible(False)
+        return space
+
+    def _sync_tracking_layout(self, initial: bool = False):
+        """Show or hide the free quota card and resize to match."""
+        track_free = self._state.config.track_free_requests
+        if not initial and track_free == self._track_free_applied:
+            return
+        if not track_free:
+            self._free_card_space = self._measure_free_card_space(initial)
+        self._track_free_applied = track_free
+        self._quota_card.setVisible(track_free)
+        self._relayout_window()
+        self._update_window_for_view()
+
+    def _relayout_window(self):
+        """Force all layouts to settle after visibility or size changes."""
+        central = self.centralWidget()
+        if central is not None and central.layout() is not None:
+            central.layout().activate()
+        if self._stack.layout() is not None:
+            self._stack.layout().activate()
+        if self._content.layout() is not None:
+            self._content.layout().invalidate()
+            self._content.layout().activate()
+        self._stack.updateGeometry()
+        self.updateGeometry()
+        self.update()
+
+    def _schedule_window_relayout(self, height: int, min_height: int):
+        """Apply the resize again once the event loop (and any dialog) settles."""
+        self._pending_window_geometry = (height, min_height)
+        if self._relayout_timer is None:
+            self._relayout_timer = QTimer(self)
+            self._relayout_timer.setSingleShot(True)
+            self._relayout_timer.timeout.connect(
+                self._apply_pending_window_geometry)
+        self._relayout_timer.start(0)
+
+    def _apply_pending_window_geometry(self):
+        pending = self._pending_window_geometry
+        self._pending_window_geometry = None
+        if pending is None:
+            return
+        height, min_height = pending
+        self.setMinimumSize(360, min_height)
+        self.resize(self.width(), height)
+        self._relayout_window()
+
+    def _update_window_for_view(self, name: Optional[str] = None):
+        """Keep the window compact when free quota tracking is disabled."""
+        if self._free_card_space <= 0:
+            return
+        view_name = name if name is not None else self._current_view_name()
+        compact = (
+            not self._track_free_applied
+            and view_name in ("content", "loading")
+        )
+        if compact:
+            compact_min = max(1, self._full_min_height - self._free_card_space)
+            new_min = compact_min
+            if not self._window_height_reduced:
+                target_height = max(
+                    compact_min, self.height() - self._free_card_space)
+            else:
+                target_height = self.height()
+        else:
+            new_min = self._full_min_height
+            if self._window_height_reduced:
+                target_height = max(self._full_min_height, self.height())
+            else:
+                target_height = self.height()
+
+        changed = (
+            compact != self._window_height_reduced
+            or self.minimumHeight() != new_min
+        )
+        if not changed:
+            return
+        self._window_height_reduced = compact
+        self.setMinimumSize(360, new_min)
+        self.resize(self.width(), target_height)
+        self._relayout_window()
+        self._schedule_window_relayout(target_height, new_min)
 
     def _build_loading_view(self):
         self._loading_view = QWidget()
@@ -672,6 +804,9 @@ class MainWindow(QMainWindow):
 
     def _show_usage(self, summary: UsageSummary):
         """Update all content widgets with the latest usage data."""
+        self._sync_tracking_layout()
+        track_free = self._track_free_applied
+
         q = summary.free_quota
 
         remaining = q.remaining
@@ -717,10 +852,17 @@ class MainWindow(QMainWindow):
             self._last_updated_label.setStyleSheet("")
 
         u = summary.daily_usage
-        self._stat_usage_label.setText(
-            f"Requests today: {u.total_requests:,} "
-            f"({u.free_requests:,} free) · Tokens: {u.total_tokens:,}"
-        )
+        if track_free:
+            usage_text = (
+                f"Requests today: {u.total_requests:,} "
+                f"({u.free_requests:,} free) · Tokens: {u.total_tokens:,}"
+            )
+        else:
+            usage_text = (
+                f"Requests today: {u.total_requests:,} · "
+                f"Tokens: {u.total_tokens:,}"
+            )
+        self._stat_usage_label.setText(usage_text)
         self._stat_spending_label.setText(f"Spending Today: {format_currency(u.spending)}")
 
         credits_remaining = _credits_remaining(summary)
@@ -737,6 +879,7 @@ class MainWindow(QMainWindow):
         else:
             time_fmt = '%I:%M %p'
         self._last_updated_label.setText(f"Updated {updated.strftime(time_fmt)}")
+        self._relayout_window()
 
     def _on_time_format_changed(self):
         """Refresh the last-updated label when clock format toggles."""
@@ -748,11 +891,13 @@ class MainWindow(QMainWindow):
         """Show a warning note below the footer without hiding the update time."""
         self._stale_warning.setText(f"⚠ {message}")
         self._stale_warning.setVisible(True)
+        self._relayout_window()
 
     def _clear_stale_indicator(self):
         """Hide the stale-data warning."""
         self._stale_warning.clear()
         self._stale_warning.setVisible(False)
+        self._relayout_window()
 
     # --- Button callbacks ---
 
@@ -842,6 +987,9 @@ class SettingsDialog(QDialog):
         refresh_box = self._build_refresh_form()
         content_layout.addWidget(refresh_box)
 
+        tracking_box = self._build_tracking_form()
+        content_layout.addWidget(tracking_box)
+
         appearance_box = self._build_appearance_form()
         content_layout.addWidget(appearance_box)
 
@@ -927,6 +1075,36 @@ class SettingsDialog(QDialog):
         layout.addLayout(row)
         return box
 
+    def _build_tracking_form(self) -> QWidget:
+        box = QWidget()
+        layout = QVBoxLayout(box)
+        layout.setSpacing(8)
+
+        title = QLabel("Usage Tracking")
+        title.setStyleSheet("font-weight: bold;")
+        layout.addWidget(title)
+
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        tooltip = (
+            "Show the free-model daily quota and free-request counts.\n"
+            "Turn off if you only use paid models."
+        )
+        self._track_free_label = QLabel("Track free model requests")
+        self._track_free_label.setToolTip(tooltip)
+        self._track_free_label.setStyleSheet(
+            f"color: {self._secondary_text_color()};"
+        )
+        row.addWidget(self._track_free_label)
+        row.addStretch()
+        self._track_free_switch = QCheckBox()
+        self._track_free_switch.setToolTip(tooltip)
+        self._track_free_switch.setChecked(self._config.track_free_requests)
+        row.addWidget(self._track_free_switch)
+        layout.addLayout(row)
+
+        return box
+
     def _build_appearance_form(self) -> QWidget:
         box = QWidget()
         layout = QVBoxLayout(box)
@@ -990,6 +1168,7 @@ class SettingsDialog(QDialog):
             self._interval_label,
             self._hint_label,
             self._start_hidden_label,
+            self._track_free_label,
         ):
             if label is not None:
                 label.setStyleSheet(f"color: {color};")
@@ -1115,9 +1294,13 @@ class SettingsDialog(QDialog):
         self._config.dark_theme = self._dark_switch.isChecked()
         self._config.use_24h_clock = self._clock_switch.isChecked()
         self._config.start_hidden = self._start_hidden_switch.isChecked()
+        self._config.track_free_requests = self._track_free_switch.isChecked()
         self._config.save()
         _apply_dark_theme(self._config.dark_theme)
         self._main_window._on_time_format_changed()
+        update_tray = getattr(self._main_window._app, "_update_tray", None)
+        if callable(update_tray):
+            update_tray()
 
         key = self._key_entry.text().strip()
         if key:
@@ -1223,7 +1406,11 @@ class QuotaApplication(QApplication):
         """Refresh the tray icon from the current application state."""
         if self._tray is None or self._state is None:
             return
-        color, tooltip = _tray_presentation(self._state.status, self._state.summary)
+        color, tooltip = _tray_presentation(
+            self._state.status,
+            self._state.summary,
+            self._state.config.track_free_requests,
+        )
         self._tray.set_status(color, tooltip)
 
     def show_window(self):
