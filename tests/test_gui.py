@@ -185,6 +185,50 @@ class TestContentDisplay:
         assert not main_window._stat_credits_label.isHidden()
         assert main_window._stat_credits_label.text() == "Credits remaining: $74.50"
 
+    def test_bottom_stats_are_stacked_vertically(self, main_window):
+        """Footer lines must not collide at the minimum window width."""
+        summary = UsageSummary(
+            date="2024-01-15",
+            free_quota=FreeModelQuota(limit=1000, used=250, remaining=750),
+            daily_usage=DailyUsage(
+                date="2024-01-15",
+                free_requests=16,
+                total_requests=10,
+                total_tokens=1234,
+                spending=0.25,
+            ),
+            total_credits=100.0,
+            total_usage=25.5,
+            fetched_at=None,
+        )
+        main_window._show_usage(summary)
+        main_window._show_stale_indicator("Network error")
+        main_window._switch_to_view("content")
+        main_window.resize(
+            main_window.minimumWidth(), main_window.minimumHeight())
+        QApplication.processEvents()
+        main_window._content.layout().activate()
+
+        labels = [
+            main_window._stat_usage_label,
+            main_window._stat_spending_label,
+            main_window._stat_credits_label,
+            main_window._last_updated_label,
+            main_window._stale_warning,
+        ]
+        for label in labels:
+            assert label.isVisible()
+
+        for upper, lower in zip(labels, labels[1:]):
+            upper_geo = upper.geometry()
+            lower_geo = lower.geometry()
+            assert lower_geo.left() == upper_geo.left(), (
+                f"{lower.text()!r} is not aligned with {upper.text()!r}"
+            )
+            assert lower_geo.top() > upper_geo.bottom(), (
+                f"{lower.text()!r} overlaps {upper.text()!r}"
+            )
+
     def test_stale_warning_visible_on_error_with_summary(self, main_window, state):
         from ortracker.app_state import AppStatus
         summary = self._make_summary()

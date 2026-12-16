@@ -551,7 +551,7 @@ class MainWindow(QMainWindow):
     def _build_content_view(self):
         self._content = QWidget()
         content_layout = QVBoxLayout(self._content)
-        content_layout.setContentsMargins(12, 2, 12, 2)
+        content_layout.setContentsMargins(12, 2, 12, 6)
         content_layout.setSpacing(2)
 
         # --- Quota card ---
@@ -586,16 +586,20 @@ class MainWindow(QMainWindow):
         numbers_row.addWidget(self._quota_used_label)
         card_layout.addLayout(numbers_row)
 
-        self._stat_usage_label = QLabel()
-        self._stat_usage_label.setStyleSheet("color: #555555;")
-        card_layout.addWidget(self._stat_usage_label)
-
         content_layout.addWidget(self._quota_card)
 
         # --- Footer ---
-        footer = QHBoxLayout()
+        # Every line gets its own row: at the minimum window width the
+        # horizontal row clipped the labels into each other.
+        footer = QVBoxLayout()
         footer.setContentsMargins(12, 1, 12, 1)
+        footer.setSpacing(1)
         self._footer_layout = footer
+
+        self._stat_usage_label = QLabel()
+        self._stat_usage_label.setStyleSheet("color: #555555;")
+        self._stat_usage_label.setWordWrap(True)
+        footer.addWidget(self._stat_usage_label)
 
         self._stat_spending_label = QLabel("Spending Today: $0.00")
         self._stat_spending_label.setStyleSheet("color: #555555;")
@@ -606,20 +610,18 @@ class MainWindow(QMainWindow):
         self._stat_credits_label.setVisible(False)
         footer.addWidget(self._stat_credits_label)
 
-        footer.addStretch()
-
         self._last_updated_label = QLabel()
         self._last_updated_label.setStyleSheet("color: #555555;")
         footer.addWidget(self._last_updated_label)
 
-        content_layout.addLayout(footer)
-
         self._stale_warning = QLabel()
         self._stale_warning.setStyleSheet("color: orange;")
-        self._stale_warning.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self._stale_warning.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self._stale_warning.setWordWrap(True)
         self._stale_warning.setVisible(False)
-        content_layout.addWidget(self._stale_warning)
+        footer.addWidget(self._stale_warning)
+
+        content_layout.addLayout(footer)
 
         self._stack.addWidget(self._content)
 
