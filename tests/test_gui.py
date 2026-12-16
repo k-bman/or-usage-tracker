@@ -180,12 +180,13 @@ class TestContentDisplay:
             fetched_at=None,
         )
         main_window._show_usage(summary)
-        assert "10" in main_window._stat_usage_label.text()
-        assert "1,234" in main_window._stat_usage_label.text()
+        assert main_window._quota_remaining_label.text() == "750 remaining"
+        assert main_window._quota_used_label.text() == "(250 / 1,000)"
+        assert not hasattr(main_window, "_stat_usage_label")
         assert not main_window._stat_credits_label.isHidden()
         assert main_window._stat_credits_label.text() == "Credits remaining: $74.50"
 
-    def test_track_free_disabled_hides_quota_and_free_count(
+    def test_track_free_disabled_hides_quota_and_keeps_spending(
         self, main_window, state
     ):
         state._config.track_free_requests = False
@@ -205,12 +206,10 @@ class TestContentDisplay:
         )
         main_window._show_usage(summary)
         assert main_window._quota_card.isHidden()
-        usage_text = main_window._stat_usage_label.text()
-        assert "Requests today: 10" in usage_text
-        assert "Tokens: 1,234" in usage_text
-        assert "free" not in usage_text
+        assert main_window._stat_spending_label.text() == "Spending Today: $0.25"
+        assert main_window._stat_credits_label.text() == "Credits remaining: $74.50"
 
-    def test_track_free_enabled_shows_quota_and_free_count(
+    def test_track_free_enabled_shows_quota_only(
         self, main_window, state
     ):
         state._config.track_free_requests = True
@@ -220,7 +219,7 @@ class TestContentDisplay:
             daily_usage=DailyUsage(
                 date="2024-01-15",
                 free_requests=16,
-                total_requests=10,
+                total_requests=26,
                 total_tokens=1234,
                 spending=0.25,
             ),
@@ -228,8 +227,9 @@ class TestContentDisplay:
         )
         main_window._show_usage(summary)
         assert not main_window._quota_card.isHidden()
-        usage_text = main_window._stat_usage_label.text()
-        assert "16 free" in usage_text
+        assert main_window._quota_remaining_label.text() == "750 remaining"
+        assert main_window._quota_used_label.text() == "(250 / 1,000)"
+        assert not hasattr(main_window, "_stat_usage_label")
 
     def test_track_free_disabled_layout_fits_at_minimum_size(
         self, main_window, state
@@ -276,6 +276,8 @@ class TestContentDisplay:
                 total_tokens=1234,
                 spending=0.25,
             ),
+            total_credits=100.0,
+            total_usage=25.5,
             fetched_at=None,
         )
         main_window._switch_to_view("content")
@@ -283,21 +285,23 @@ class TestContentDisplay:
         QApplication.processEvents()
         on_height = main_window.height()
         on_gap = (
-            main_window._stat_spending_label.geometry().top()
-            - main_window._stat_usage_label.geometry().top()
+            main_window._stat_credits_label.geometry().top()
+            - main_window._stat_spending_label.geometry().top()
         )
-        on_stat_geometry = main_window._stat_usage_label.geometry().getRect()
         on_spending_geometry = (
             main_window._stat_spending_label.geometry().getRect())
+        on_credits_geometry = (
+            main_window._stat_credits_label.geometry().getRect())
 
         state._config.track_free_requests = False
         main_window._show_usage(summary)
         QApplication.processEvents()
         assert main_window.height() < on_height
         assert main_window.minimumHeight() < 260
+        assert main_window._quota_card.isHidden()
         off_gap = (
-            main_window._stat_spending_label.geometry().top()
-            - main_window._stat_usage_label.geometry().top()
+            main_window._stat_credits_label.geometry().top()
+            - main_window._stat_spending_label.geometry().top()
         )
         assert off_gap == on_gap
 
@@ -306,10 +310,11 @@ class TestContentDisplay:
         QApplication.processEvents()
         assert main_window.height() == on_height
         assert main_window.minimumHeight() == 260
-        assert main_window._stat_usage_label.geometry().getRect() == (
-            on_stat_geometry)
+        assert not main_window._quota_card.isHidden()
         assert main_window._stat_spending_label.geometry().getRect() == (
             on_spending_geometry)
+        assert main_window._stat_credits_label.geometry().getRect() == (
+            on_credits_geometry)
 
     def test_bottom_stats_are_stacked_vertically(self, main_window):
         """Footer lines must not collide at the minimum window width."""
@@ -336,7 +341,6 @@ class TestContentDisplay:
         main_window._content.layout().activate()
 
         labels = [
-            main_window._stat_usage_label,
             main_window._stat_spending_label,
             main_window._stat_credits_label,
             main_window._last_updated_label,
@@ -691,6 +695,23 @@ class TestTrayPresentation:
         tooltip = _tray_tooltip(AppStatus.READY, _summary(spending=1.25))
         assert "$1.25 today" in tooltip
 
+    def test_tooltip_only_shows_quota_for_free_requests(self, app):
+        from ortracker.app_state import AppStatus
+        from ortracker.gui import _tray_tooltip
+
+        summary = _summary(used=250, limit=1000)
+        summary.daily_usage.free_requests = 3
+        summary.daily_usage.total_requests = 10
+        tooltip = _tray_tooltip(AppStatus.READY, summary, track_free=True)
+        assert "750 free requests remaining (250 / 1,000)" in tooltip
+        assert "requests today" not in tooltip
+        assert "paid" not in tooltip
+
+        tooltip_off = _tray_tooltip(AppStatus.READY, summary, track_free=False)
+        assert "requests today" not in tooltip_off
+        assert "free" not in tooltip_off
+        assert "paid" not in tooltip_off
+
     def test_free_tracking_disabled_hides_quota_tooltip(self, app):
         from ortracker.app_state import AppStatus
         from ortracker.gui import _tray_tooltip
@@ -702,7 +723,9 @@ class TestTrayPresentation:
         )
         assert "free requests" not in tooltip
         assert "$1.25 today" in tooltip
-        assert "requests today" in tooltip
+        assert "requests today" not in tooltip
+        assert "free," not in tooltip
+        assert "paid" not in tooltip
 
     def test_free_tracking_disabled_ignores_quota_color(self, app):
         from ortracker.app_state import AppStatus

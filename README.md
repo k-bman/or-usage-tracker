@@ -244,7 +244,8 @@ Tray behavior:
   at 80%+, red at 90%+, grey with no key configured or while loading, red on
   error.
 - The tooltip carries the numbers (e.g. `750 free requests remaining
-  (250 / 1,000) — $1.23 today — 42 requests today — $99.00 credits remaining`).
+  (250 / 1,000) — $1.23 today — $99.00 credits remaining`).
+  When **Track free model requests** is disabled, only spending and credits are shown.
 - Menu: **Show Dashboard**, **Refresh Now**, **Settings…**, **Quit**.
 
 ### Optional Hyprland integration
@@ -359,7 +360,7 @@ Configurable options (in Settings):
 |---------|---------|-------------|
 | API Key | (none) | Your OpenRouter API key |
 | Refresh interval | 10 minutes | How often to auto-refresh usage data |
-| Track free model requests | On | Show free-model quota and free-request counts (hide for paid-only usage) |
+| Track free model requests | On | Show the free-model quota bar and request count; when off, show only spending and credits |
 | Dark theme | On | Enable dark color scheme |
 | 24-hour clock | Off | Use 24-hour time format for "Last Updated" |
 | Start hidden in tray | Off | Start in the system tray instead of opening the window (ignored when no tray is available) |
@@ -371,7 +372,6 @@ Settings are saved automatically when you click **Apply**, and persist between s
 The main window shows:
 
 - **Free Model Requests**: A progress bar with remaining count and used/total ratio (e.g., "750 remaining", "(250 / 1,000)"). Hidden when **Track free model requests** is disabled, and the window shrinks to fit the remaining stats.
-- **Requests today / Tokens**: total requests, free requests, and total tokens (free-request count omitted when tracking is disabled)
 - **Spending Today**: USD cost of today's usage
 - **Credits remaining**: lifetime credits minus lifetime usage, when available
 - **Updated**: Time of last successful fetch (12-hour by default; 24-hour when enabled)

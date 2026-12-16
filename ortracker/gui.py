@@ -144,8 +144,6 @@ def _tray_tooltip(
     if summary.daily_usage:
         if summary.daily_usage.spending:
             parts.append(f"{format_currency(summary.daily_usage.spending)} today")
-        if summary.daily_usage.total_requests:
-            parts.append(f"{summary.daily_usage.total_requests:,} requests today")
         if summary.daily_usage.byok_spending:
             parts.append(
                 f"{format_currency(summary.daily_usage.byok_spending)} BYOK today")
@@ -351,7 +349,7 @@ class MainWindow(QMainWindow):
         self.resize(420, 260)
         self.setMinimumSize(360, 260)
         self._full_min_height = 260
-        self._free_card_space = 0
+        self._compact_space = 0
         self._window_height_reduced = False
         self._track_free_applied = True
         self._pending_window_geometry = None
@@ -468,11 +466,11 @@ class MainWindow(QMainWindow):
                 return name
         return ""
 
-    def _measure_free_card_space(self, initial: bool = False) -> int:
-        """Measure the vertical space taken by the free quota card."""
-        spacing = self._content.layout().spacing()
-        was_hidden = self._quota_card.isHidden()
-        if was_hidden:
+    def _measure_compact_space(self, initial: bool = False) -> int:
+        """Measure space removed when free tracking is disabled."""
+        content_spacing = self._content.layout().spacing()
+        card_hidden = self._quota_card.isHidden()
+        if card_hidden:
             self._quota_card.setVisible(True)
         if initial or self._stack.currentWidget() is not self._content:
             self._content.resize(
@@ -481,18 +479,18 @@ class MainWindow(QMainWindow):
             )
             self._content.layout().invalidate()
         self._content.layout().activate()
-        space = self._quota_card.height() + spacing
-        if was_hidden:
+        space = self._quota_card.height() + content_spacing
+        if card_hidden:
             self._quota_card.setVisible(False)
         return space
 
     def _sync_tracking_layout(self, initial: bool = False):
-        """Show or hide the free quota card and resize to match."""
+        """Show or hide the free tracking card and resize to match."""
         track_free = self._state.config.track_free_requests
         if not initial and track_free == self._track_free_applied:
             return
         if not track_free:
-            self._free_card_space = self._measure_free_card_space(initial)
+            self._compact_space = self._measure_compact_space(initial)
         self._track_free_applied = track_free
         self._quota_card.setVisible(track_free)
         self._relayout_window()
@@ -534,7 +532,7 @@ class MainWindow(QMainWindow):
 
     def _update_window_for_view(self, name: Optional[str] = None):
         """Keep the window compact when free quota tracking is disabled."""
-        if self._free_card_space <= 0:
+        if self._compact_space <= 0:
             return
         view_name = name if name is not None else self._current_view_name()
         compact = (
@@ -542,11 +540,11 @@ class MainWindow(QMainWindow):
             and view_name in ("content", "loading")
         )
         if compact:
-            compact_min = max(1, self._full_min_height - self._free_card_space)
+            compact_min = max(1, self._full_min_height - self._compact_space)
             new_min = compact_min
             if not self._window_height_reduced:
                 target_height = max(
-                    compact_min, self.height() - self._free_card_space)
+                    compact_min, self.height() - self._compact_space)
             else:
                 target_height = self.height()
         else:
@@ -728,11 +726,6 @@ class MainWindow(QMainWindow):
         footer.setSpacing(1)
         self._footer_layout = footer
 
-        self._stat_usage_label = QLabel()
-        self._stat_usage_label.setStyleSheet("color: #555555;")
-        self._stat_usage_label.setWordWrap(True)
-        footer.addWidget(self._stat_usage_label)
-
         self._stat_spending_label = QLabel("Spending Today: $0.00")
         self._stat_spending_label.setStyleSheet("color: #555555;")
         footer.addWidget(self._stat_spending_label)
@@ -838,7 +831,6 @@ class MainWindow(QMainWindow):
             self._quota_title.setStyleSheet("font-weight: bold; color: #555555;")
             self._quota_remaining_label.setStyleSheet("font-weight: bold; font-size: 1.1em; color: #555555;")
             self._quota_used_label.setStyleSheet("color: #555555;")
-            self._stat_usage_label.setStyleSheet("color: #555555;")
             self._stat_spending_label.setStyleSheet("color: #555555;")
             self._stat_credits_label.setStyleSheet("color: #555555;")
             self._last_updated_label.setStyleSheet("color: #555555;")
@@ -846,23 +838,11 @@ class MainWindow(QMainWindow):
             self._quota_title.setStyleSheet("font-weight: bold;")
             self._quota_remaining_label.setStyleSheet("font-weight: bold; font-size: 1.1em;")
             self._quota_used_label.setStyleSheet("")
-            self._stat_usage_label.setStyleSheet("")
             self._stat_spending_label.setStyleSheet("")
             self._stat_credits_label.setStyleSheet("")
             self._last_updated_label.setStyleSheet("")
 
         u = summary.daily_usage
-        if track_free:
-            usage_text = (
-                f"Requests today: {u.total_requests:,} "
-                f"({u.free_requests:,} free) · Tokens: {u.total_tokens:,}"
-            )
-        else:
-            usage_text = (
-                f"Requests today: {u.total_requests:,} · "
-                f"Tokens: {u.total_tokens:,}"
-            )
-        self._stat_usage_label.setText(usage_text)
         self._stat_spending_label.setText(f"Spending Today: {format_currency(u.spending)}")
 
         credits_remaining = _credits_remaining(summary)
@@ -1087,8 +1067,8 @@ class SettingsDialog(QDialog):
         row = QHBoxLayout()
         row.setSpacing(12)
         tooltip = (
-            "Show the free-model daily quota and free-request counts.\n"
-            "Turn off if you only use paid models."
+            "Show the free-model daily quota bar and request count.\n"
+            "When off, only spending and credits are shown."
         )
         self._track_free_label = QLabel("Track free model requests")
         self._track_free_label.setToolTip(tooltip)
