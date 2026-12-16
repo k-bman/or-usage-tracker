@@ -164,6 +164,42 @@ class TestContentDisplay:
         # 24h format has no AM/PM
         assert "AM" not in text and "PM" not in text
 
+    def test_usage_details_and_credits_labels(self, main_window):
+        summary = UsageSummary(
+            date="2024-01-15",
+            free_quota=FreeModelQuota(limit=1000, used=250, remaining=750),
+            daily_usage=DailyUsage(
+                date="2024-01-15",
+                free_requests=5,
+                total_requests=10,
+                total_tokens=1234,
+                spending=0.25,
+            ),
+            total_credits=100.0,
+            total_usage=25.5,
+            fetched_at=None,
+        )
+        main_window._show_usage(summary)
+        assert "10" in main_window._stat_usage_label.text()
+        assert "1,234" in main_window._stat_usage_label.text()
+        assert not main_window._stat_credits_label.isHidden()
+        assert main_window._stat_credits_label.text() == "Credits remaining: $74.50"
+
+    def test_stale_warning_visible_on_error_with_summary(self, main_window, state):
+        from ortracker.app_state import AppStatus
+        summary = self._make_summary()
+        state._summary = summary
+        state._status = AppStatus.ERROR
+        state._status_message = "Network error"
+        main_window._on_state_changed()
+        assert not main_window._stale_warning.isHidden()
+        assert main_window._stale_warning.text().startswith("⚠")
+        assert "Network error" in main_window._stale_warning.text()
+        assert main_window._last_updated_label.text().startswith("Updated ")
+        state._set_ready(summary)
+        assert main_window._stale_warning.isHidden()
+        assert main_window._stale_warning.text() == ""
+
 
 class TestSettingsDialog:
     """Verify SettingsDialog initializes and behaves correctly."""
@@ -246,8 +282,9 @@ class TestSettingsDialog:
         assert settings_dialog._interval_spin.value() == 10
 
     def test_interval_spin_range(self, settings_dialog):
+        from ortracker.config import MAX_REFRESH_INTERVAL_MS
         assert settings_dialog._interval_spin.minimum() == 1
-        assert settings_dialog._interval_spin.maximum() == 120
+        assert settings_dialog._interval_spin.maximum() == MAX_REFRESH_INTERVAL_MS // 60000
 
     def test_has_key_entry(self, settings_dialog):
         assert hasattr(settings_dialog, "_key_entry")
@@ -261,6 +298,16 @@ class TestSettingsDialog:
         settings_dialog._config._data["use_24h_clock"] = True
         settings_dialog._clock_switch.setChecked(True)
         assert settings_dialog._clock_switch.isChecked() is True
+
+    def test_cancel_reverts_theme_preview(self, main_window, state):
+        state._config.dark_theme = True
+        dialog = SettingsDialog(main_window, state)
+        dialog.show()
+        dialog._dark_switch.setChecked(False)
+        assert state._config.dark_theme is True
+        dialog._on_cancel()
+        assert state._config.dark_theme is True
+        _apply_dark_theme(True)
 
 
 class TestQuotaWarningColors:

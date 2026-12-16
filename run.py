@@ -55,9 +55,14 @@ def _notify(message: str) -> None:
 
 try:
     import PySide6  # noqa: F401
-except ImportError:
+    from PySide6 import QtWidgets  # noqa: F401
+    import keyring  # noqa: F401
+    import requests  # noqa: F401
+except ImportError as exc:
+    missing = getattr(exc, "name", None) or str(exc)
     message = (
-        f"PySide6 is not installed for {sys.executable}.\n\n"
+        f"A required dependency is missing for {sys.executable}: {missing}.\n\n"
+        f"Python interpreter: {sys.executable}\n\n"
         "Run the app with an interpreter that has it:\n"
         "  ortracker\n"
         "  (or: ./run, which prefers the project virtualenv when it has one)\n\n"

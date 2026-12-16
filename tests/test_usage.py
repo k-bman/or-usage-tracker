@@ -10,8 +10,6 @@ from ortracker.usage import (
     parse_keys_response,
     parse_activity_response,
     aggregate_daily_usage,
-    parse_analytics_query_response,
-    parse_analytics_row,
     parse_credits_response,
     build_usage_summary,
     get_quota_warning_level,
@@ -53,6 +51,10 @@ class TestIsFreeModel(unittest.TestCase):
     def test_regular_model_with_free_substring(self):
         self.assertFalse(is_free_model("openai/gpt-free-model"))
         self.assertFalse(is_free_model("free-model-variant"))
+
+    def test_non_string_input_does_not_raise(self):
+        for value in (123, {"a": 1}, ["openai/gpt-4o:free"], True):
+            self.assertFalse(is_free_model(value))
 
 
 class TestUtcDateString(unittest.TestCase):
@@ -356,81 +358,33 @@ class TestAggregateDailyUsage(unittest.TestCase):
         self.assertEqual(usage.spending, 0.5)
         self.assertEqual(usage.byok_spending, 0.1)
 
+    def test_malformed_model_value_does_not_raise(self):
+        items = [
+            {"date": "2025-01-15", "model": 123, "requests": 5,
+             "usage": 0.0, "prompt_tokens": 0, "completion_tokens": 0,
+             "reasoning_tokens": 0, "cached_tokens": 0,
+             "byok_usage_inference": 0.0},
+        ]
+        usage = aggregate_daily_usage(items, "2025-01-15")
+        self.assertEqual(usage.total_requests, 5)
+        self.assertEqual(usage.free_requests, 0)
 
-class TestParseAnalyticsQueryResponse(unittest.TestCase):
-    """Tests for parsing POST /api/v1/analytics/query response."""
-
-    def test_valid_response(self):
-        data = {
-            "data": {
-                "data": [
-                    {"date__day": "2025-01-15", "request_count": 500, "cost": 0.5},
-                ],
-                "metadata": {"query_time_ms": 42, "row_count": 1, "truncated": False},
-            }
-        }
-        rows = parse_analytics_query_response(data)
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["request_count"], 500)
-
-    def test_flat_data_response(self):
-        data = {"data": [{"date": "2025-01-15", "request_count": 100}]}
-        rows = parse_analytics_query_response(data)
-        self.assertEqual(len(rows), 1)
-
-    def test_malformed_response(self):
-        self.assertEqual(parse_analytics_query_response({}), [])
-        self.assertEqual(parse_analytics_query_response(None), [])
-        self.assertEqual(parse_analytics_query_response({"data": "not_dict"}), [])
-
-    def test_flat_with_data_as_string(self):
-        # If data.data is not a list, try data directly
-        data = {"data": "not_a_dict"}
-        rows = parse_analytics_query_response(data)
-        self.assertEqual(rows, [])
+    def test_free_model_permaslug_counts_as_free(self):
+        items = [
+            {"date": "2025-01-15", "model": "some-alias",
+             "model_permaslug": "openai/gpt-4o:free",
+             "requests": 7, "usage": 0.0, "prompt_tokens": 0,
+             "completion_tokens": 0, "reasoning_tokens": 0,
+             "cached_tokens": 0, "byok_usage_inference": 0.0},
+        ]
+        usage = aggregate_daily_usage(items, "2025-01-15")
+        self.assertEqual(usage.free_requests, 7)
 
 
-class TestParseAnalyticsRow(unittest.TestCase):
-    """Tests for normalizing analytics query rows."""
-
-    def test_normalize_date_field(self):
-        row = {"date__day": "2025-01-15", "request_count": 100}
-        normalized = parse_analytics_row(row)
-        self.assertEqual(normalized["date"], "2025-01-15")
-        self.assertEqual(normalized["requests"], 100)
-
-    def test_normalize_cost_field(self):
-        row = {"date": "2025-01-15", "cost": 1.5}
-        normalized = parse_analytics_row(row)
-        self.assertEqual(normalized["usage"], 1.5)
-
-    def test_no_normalization_needed(self):
-        row = {"date": "2025-01-15", "requests": 100, "usage": 0.5}
-        normalized = parse_analytics_row(row)
-        self.assertEqual(normalized["requests"], 100)
-        self.assertEqual(normalized["usage"], 0.5)
-
-    def test_total_tokens_calculated(self):
-        """When total_tokens is missing, compute from prompt + completion."""
-        row = {"date": "2025-01-15", "prompt_tokens": 100, "completion_tokens": 50}
-        normalized = parse_analytics_row(row)
-        self.assertEqual(normalized["total_tokens"], 150)
-
-    def test_total_tokens_not_overwritten(self):
-        """Existing total_tokens should not be overwritten."""
-        row = {"date": "2025-01-15", "total_tokens": 200, "prompt_tokens": 100, "completion_tokens": 50}
-        normalized = parse_analytics_row(row)
-        self.assertEqual(normalized["total_tokens"], 200)
-
-    def test_total_tokens_missing_partial_data(self):
-        """If prompt or completion tokens missing, total_tokens stays unset."""
-        row = {"date": "2025-01-15", "prompt_tokens": 100}
-        normalized = parse_analytics_row(row)
-        self.assertNotIn("total_tokens", normalized)
+class TestSingleKeyWrapped(unittest.TestCase):
+    """parse_keys_response should handle /key response wrapped in a list."""
 
     def test_single_key_wrapped_from_key_endpoint(self):
-        """parse_keys_response should handle /key response wrapped in a list."""
-        # Simulate the fallback: wrap /key response data in a list
         response = {
             "data": {
                 "hash": "keyhash123",
@@ -443,7 +397,6 @@ class TestParseAnalyticsRow(unittest.TestCase):
                 },
             }
         }
-        # After wrapping in fallback logic: {"data": [key_data]}
         wrapped = {"data": [response["data"]]}
         keys = parse_keys_response(wrapped)
         self.assertEqual(len(keys), 1)
@@ -587,6 +540,55 @@ class TestBuildUsageSummary(unittest.TestCase):
         self.assertIsNotNone(summary.error)
         self.assertEqual(summary.error, "Network error")
 
+    def test_disabled_keys_excluded_from_quota(self):
+        keys = parse_keys_response({
+            "data": [
+                {
+                    "hash": "active",
+                    "is_management_key": False,
+                    "free_model_daily_requests": {
+                        "limit": 1000, "remaining": 900, "used": 100},
+                },
+                {
+                    "hash": "disabled",
+                    "disabled": True,
+                    "is_management_key": False,
+                    "free_model_daily_requests": {
+                        "limit": 1000, "remaining": 1000, "used": 0},
+                },
+            ]
+        })
+        summary = build_usage_summary(
+            keys=keys,
+            activity_items=[],
+            configured_free_limit=50,
+            date_str="2025-01-15",
+        )
+        self.assertEqual(summary.free_quota.limit, 1000)
+        self.assertEqual(summary.free_quota.used, 100)
+        self.assertEqual(summary.free_quota.remaining, 900)
+
+    def test_config_quota_over_limit_has_negative_remaining(self):
+        activity = [{
+            "date": "2025-01-15",
+            "model": "openai/gpt-4o:free",
+            "requests": 150,
+            "usage": 0.0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "reasoning_tokens": 0,
+            "cached_tokens": 0,
+            "byok_usage_inference": 0.0,
+        }]
+        summary = build_usage_summary(
+            keys=[],
+            activity_items=activity,
+            configured_free_limit=100,
+            date_str="2025-01-15",
+        )
+        self.assertEqual(summary.free_quota.used, 150)
+        self.assertEqual(summary.free_quota.remaining, -50)
+
     def test_no_activity_uses_key_data(self):
         """When activity items are empty, use key data for daily usage stats."""
         keys = parse_keys_response({
@@ -694,6 +696,24 @@ class TestParseRateLimitHeaders(unittest.TestCase):
         })
         self.assertIsNone(rl.limit)
         self.assertIsNone(rl.remaining)
+
+    def test_mixed_casing_headers(self):
+        rl = parse_rate_limit_headers({
+            "X-Ratelimit-Limit": "100",
+            "X-RATELIMIT-REMAINING": "42",
+        })
+        self.assertEqual(rl.limit, 100)
+        self.assertEqual(rl.remaining, 42)
+
+    def test_retry_after_http_date(self):
+        from email.utils import format_datetime
+        when = datetime.now(timezone.utc) + timedelta(seconds=30)
+        rl = parse_rate_limit_headers({
+            "Retry-After": format_datetime(when, usegmt=True),
+        })
+        self.assertIsNotNone(rl.retry_after)
+        self.assertGreaterEqual(rl.retry_after, 25)
+        self.assertLessEqual(rl.retry_after, 35)
 
 
 class TestEdgeCases(unittest.TestCase):

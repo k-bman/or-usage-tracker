@@ -38,6 +38,10 @@ def validate_base_url(url: str) -> str:
         return DEFAULT_BASE_URL
     if (parsed.hostname or "").lower() not in ALLOWED_HOSTS:
         return DEFAULT_BASE_URL
+    if parsed.username is not None or parsed.password is not None:
+        return DEFAULT_BASE_URL
+    if parsed.query or parsed.fragment:
+        return DEFAULT_BASE_URL
     return url.strip().rstrip("/")
 
 
@@ -104,8 +108,12 @@ class OpenRouterClient:
     def _handle_error(self, resp, status_code: int, body: str) -> None:
         """Parse error response and raise the appropriate exception."""
         rate_limit = None
-        if hasattr(resp, "headers"):
-            rate_limit = parse_rate_limit_headers(dict(resp.headers) if hasattr(resp, 'headers') and resp.headers else {})
+        try:
+            raw_headers = resp.headers
+        except AttributeError:
+            raw_headers = None
+        if raw_headers:
+            rate_limit = parse_rate_limit_headers(raw_headers)
 
         # Try to parse error message from response body
         message = body or "Unknown error"
@@ -185,6 +193,7 @@ class OpenRouterClient:
                 "headers": self._build_headers(),
                 "timeout": REQUEST_TIMEOUT,
                 "stream": True,
+                "allow_redirects": False,
             }
             if body is not None:
                 kwargs["json"] = body

@@ -15,6 +15,9 @@ venv/
 env/
 ENV/
 
+# Local-only convenience launcher (not part of the published project)
+/launch
+
 # pytest
 .pytest_cache/
 .pytest/

@@ -80,6 +80,7 @@ class AppState:
         self._refresh_timer: Optional[threading.Timer] = None
         self._refresh_lock = threading.Lock()
         self._refreshing = False
+        self._refresh_generation = 0
         self._timer_generation = 0
 
     # --- Properties ---
@@ -125,6 +126,7 @@ class AppState:
         """Store the API key securely."""
         try:
             store_api_key(api_key)
+            self._invalidate_refreshes()
             self._set_status(AppStatus.LOADING, "Fetching usage data...")
             self.refresh()
             return True
@@ -133,11 +135,22 @@ class AppState:
             return False
 
     def remove_api_key(self) -> None:
-        """Remove the stored API key."""
+        """Remove the stored API key and invalidate any in-flight refresh."""
         clear_api_key()
-        self._summary = None
-        self._set_status(AppStatus.NO_CREDENTIALS, "No API key configured")
-        self._last_error = None
+        with self._refresh_lock:
+            self._refresh_generation += 1
+            self._refreshing = False
+            self._summary = None
+            self._status = AppStatus.NO_CREDENTIALS
+            self._status_message = "No API key configured"
+            self._last_error = None
+        self._notify_listeners()
+
+    def _invalidate_refreshes(self) -> None:
+        """Discard results from any currently running refresh thread."""
+        with self._refresh_lock:
+            self._refresh_generation += 1
+            self._refreshing = False
 
     # --- Refresh ---
 
@@ -145,30 +158,43 @@ class AppState:
         """Trigger a background refresh of usage data."""
         if not self.has_credentials:
             self._set_status(AppStatus.NO_CREDENTIALS, "No API key configured")
-            self._notify_listeners()
             return
 
-        if self._refreshing:
-            return  # Already refreshing
+        with self._refresh_lock:
+            if self._refreshing:
+                return  # Already refreshing
+            self._refreshing = True
+            self._refresh_generation += 1
+            generation = self._refresh_generation
 
-        self._refreshing = True
         self._set_status(AppStatus.LOADING, "Fetching usage data...")
-        self._notify_listeners()
 
-        thread = threading.Thread(target=self._do_refresh, daemon=True)
+        thread = threading.Thread(
+            target=self._do_refresh, args=(generation,), daemon=True)
         thread.start()
 
-    def _do_refresh(self):
+    def _do_refresh(self, generation: int):
         """Background worker that fetches data from the API."""
         try:
-            self._fetch_usage()
+            self._fetch_usage(generation)
         finally:
-            self._refreshing = False
+            with self._refresh_lock:
+                if generation == self._refresh_generation:
+                    self._refreshing = False
 
-    def _fetch_usage(self):
+    def _dispatch_if_current(self, generation: int, callback: Callable):
+        """Dispatch a state update unless this refresh has been superseded."""
+        def wrapped():
+            with self._refresh_lock:
+                if generation != self._refresh_generation:
+                    return
+            callback()
+        self._dispatch(wrapped)
+
+    def _fetch_usage(self, generation: int):
         api_key = retrieve_api_key()
         if not api_key:
-            self._dispatch(lambda: self._set_status(
+            self._dispatch_if_current(generation, lambda: self._set_status(
                 AppStatus.NO_CREDENTIALS, "No API key configured"))
             return
 
@@ -194,13 +220,16 @@ class AppState:
                         keys = parse_keys_response({"data": [key_data]})
                 except (AuthenticationError, PermissionError) as e:
                     # /key also failed — key is truly invalid
-                    self._dispatch(lambda: self._handle_auth_error(e))
+                    self._dispatch_if_current(
+                        generation, lambda: self._handle_auth_error(e))
                     return
                 except NetworkError as e:
-                    self._dispatch(lambda: self._handle_network_error(e))
+                    self._dispatch_if_current(
+                        generation, lambda: self._handle_network_error(e))
                     return
             except NetworkError as e:
-                self._dispatch(lambda: self._handle_network_error(e))
+                self._dispatch_if_current(
+                    generation, lambda: self._handle_network_error(e))
                 return
 
             # Fetch activity for today
@@ -209,15 +238,17 @@ class AppState:
                 activity_response = client.get_activity(utc_today)
                 activity_items = parse_activity_response(activity_response)
             except RateLimitError as e:
-                self._dispatch(lambda: self._handle_rate_limit_error(e))
+                self._dispatch_if_current(
+                    generation, lambda: self._handle_rate_limit_error(e))
+                return
+            except NetworkError as e:
+                self._dispatch_if_current(
+                    generation, lambda: self._handle_network_error(e))
                 return
             except OpenRouterError:
                 # Activity endpoint may require Management key, have no data for today,
                 # or other non-fatal API error; key data alone is sufficient
                 activity_items = []
-            except NetworkError as e:
-                self._dispatch(lambda: self._handle_network_error(e))
-                return
 
             # Fetch credits (best effort)
             credits_data = None
@@ -237,14 +268,16 @@ class AppState:
                 fetched_at=datetime.now().astimezone(),
             )
 
-            self._dispatch(lambda: self._set_ready(summary))
+            self._dispatch_if_current(
+                generation, lambda: self._set_ready(summary))
 
         except Exception as e:
             error_msg = str(e)
             # Don't expose the API key in error messages
             if api_key and api_key in error_msg:
                 error_msg = error_msg.replace(api_key, "[REDACTED]")
-            self._dispatch(lambda: self._set_error(self._redact(error_msg)))
+            self._dispatch_if_current(
+                generation, lambda: self._set_error(self._redact(error_msg)))
 
     def _set_ready(self, summary: UsageSummary):
         with self._refresh_lock:
@@ -310,8 +343,11 @@ class AppState:
     def _handle_rate_limit_error(self, error: RateLimitError):
         """Handle rate limit errors."""
         rl = error.rate_limit
-        if rl.retry_after:
-            msg = f"Rate limited. Retrying in {rl.retry_after} seconds."
+        if rl and rl.retry_after:
+            msg = (
+                f"Rate limited by OpenRouter. Retry after {rl.retry_after} "
+                "seconds or wait for the next refresh."
+            )
         else:
             msg = "Rate limited by OpenRouter. Will retry on next refresh."
         self._set_error(msg)
@@ -363,5 +399,6 @@ class AppState:
         self.start_auto_refresh()
 
     def shutdown(self):
-        """Clean up resources."""
+        """Clean up resources and discard any in-flight refresh results."""
         self._stop_auto_refresh()
+        self._invalidate_refreshes()

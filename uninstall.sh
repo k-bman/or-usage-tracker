@@ -138,7 +138,7 @@ ask_about_keyring() {
     echo "Your OpenRouter API key is stored in the system keyring"
     echo "(GNOME Keyring / KWallet) under service 'ortracker', account 'default'."
     printf "Delete it now? [y/N] "
-    read -r reply
+    read -r reply || reply=""
     case "$reply" in
         [yY]|[yY][eE][sS]) delete_keyring_entry ;;
         *) echo "  Left the API key in the keyring." ;;
@@ -146,6 +146,11 @@ ask_about_keyring() {
 }
 
 # --- Purge ---
+HAD_VENV=0
+if [ -d "$VENV_DIR" ]; then
+    HAD_VENV=1
+fi
+
 if [ "$PURGE" -eq 1 ]; then
     ask_about_keyring
 
@@ -167,7 +172,7 @@ if [ "$PURGE" -eq 1 ]; then
         removed "$CONFIG_DIR"
     fi
 
-    if [ ! -d "$VENV_DIR" ]; then
+    if [ "$HAD_VENV" -eq 0 ]; then
         # Native mode: nothing was pip-installed, so there is nothing to
         # uninstall beyond the config above. The distribution packages are
         # shared with other applications, so we only ever offer the command.

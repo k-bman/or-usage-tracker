@@ -275,6 +275,20 @@ echo "Installing desktop entry..."
 
 mkdir -p "$DESKTOP_DIR"
 
+# Quote the Exec argument per the Desktop Entry spec so paths containing
+# spaces or reserved characters still launch correctly.
+desktop_exec_escape() {
+    local path="$1"
+    # Escape field-code marker and characters reserved inside Exec quotes.
+    path="${path//%/%%}"
+    path="${path//\\/\\\\}"
+    path="${path//\"/\\\"}"
+    path="${path//\`/\\\`}"
+    path="${path//\$/\\\$}"
+    printf '"%s"' "$path"
+}
+EXEC_ENTRY="$(desktop_exec_escape "$RUN_SCRIPT")"
+
 # Generate the desktop file with the correct paths. Both modes launch through
 # the project's ./run wrapper, which picks the right interpreter, so the entry
 # does not need to know which mode it is in.
@@ -282,7 +296,7 @@ cat > "$DESKTOP_FILE" << EOF
 [Desktop Entry]
 Name=OR Usage Tracker
 Comment=Track your OpenRouter API usage and free request limits
-Exec=$RUN_SCRIPT
+Exec=$EXEC_ENTRY
 Icon=application-internet
 Terminal=false
 Type=Application

@@ -30,7 +30,7 @@ class TestRefreshGuard(unittest.TestCase):
             started = []
             release = threading.Event()
 
-            def slow_worker(_self):
+            def slow_worker(_self, generation):
                 started.append(1)
                 release.wait(2)
 
@@ -54,7 +54,7 @@ class TestRefreshGuard(unittest.TestCase):
     def test_refreshing_flag_cleared_after_completion(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             state = make_state(tmpdir)
-            with patch.object(AppState, "_fetch_usage", lambda self: None), \
+            with patch.object(AppState, "_fetch_usage", lambda self, gen: None), \
                     patch.object(AppState, "has_credentials", True), \
                     patch("ortracker.app_state.retrieve_api_key", return_value="k"):
                 state.refresh()
@@ -176,6 +176,25 @@ class TestConfigValidation(unittest.TestCase):
         cfg = Config(path=Path(tempfile.mkdtemp()) / "nope.json").load()
         self.assertEqual(cfg.refresh_interval_ms, 600000)
 
+    def test_non_finite_numbers_fall_back(self):
+        for literal in ("Infinity", "-Infinity", "NaN"):
+            tmpdir = tempfile.mkdtemp()
+            path = Path(tmpdir) / "config.json"
+            path.write_text(
+                '{"refresh_interval_ms": %s, "free_model_daily_limit": %s}'
+                % (literal, literal)
+            )
+            cfg = Config(path=path).load()
+            self.assertEqual(cfg.refresh_interval_ms, 600000)
+            self.assertEqual(cfg.free_model_daily_limit, 1000)
+
+    def test_invalid_utf8_ignored(self):
+        tmpdir = tempfile.mkdtemp()
+        path = Path(tmpdir) / "config.json"
+        path.write_bytes(b"\xff\xfe\x00not utf8")
+        cfg = Config(path=path).load()
+        self.assertEqual(cfg.refresh_interval_ms, 600000)
+
 
 class TestErrorRedaction(unittest.TestCase):
     """A server that echoes the key must not put it in user-visible text."""
@@ -231,6 +250,68 @@ class TestErrorRedaction(unittest.TestCase):
             state = self._state(tmpdir)
             with patch("ortracker.app_state.retrieve_api_key", side_effect=RuntimeError):
                 self.assertEqual(state._redact("boom"), "boom")
+
+
+class TestStateErrorsAndRaces(unittest.TestCase):
+    """Network error ordering, refresh invalidation, and honest messages."""
+
+    def test_activity_network_error_is_not_swallowed(self):
+        from ortracker.api_client import NetworkError
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state = make_state(tmpdir)
+            calls = []
+
+            class FakeClient:
+                def __init__(self, api_key, base_url):
+                    calls.append("init")
+
+                def list_keys(self):
+                    return {"data": [{
+                        "hash": "k",
+                        "is_management_key": False,
+                        "free_model_daily_requests": {
+                            "limit": 10, "remaining": 9, "used": 1},
+                    }]}
+
+                def get_activity(self, date):
+                    raise NetworkError("offline during activity")
+
+            with patch("ortracker.app_state.retrieve_api_key", return_value="secret"), \
+                    patch("ortracker.app_state.OpenRouterClient", FakeClient), \
+                    patch.object(AppState, "has_credentials", True):
+                state._refresh_generation += 1
+                state._fetch_usage(state._refresh_generation)
+            self.assertEqual(state.status.name, "ERROR")
+            self.assertIn("offline during activity", state.status_message)
+
+    def test_remove_key_invalidates_in_flight_refresh(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state = make_state(tmpdir)
+            state._refresh_generation += 1
+            generation = state._refresh_generation
+            from ortracker.models import UsageSummary, FreeModelQuota, DailyUsage
+            summary = UsageSummary(
+                date="2025-01-15",
+                free_quota=FreeModelQuota(limit=10, used=1, remaining=9),
+                daily_usage=DailyUsage("2025-01-15", 1, 1),
+            )
+            with patch("ortracker.app_state.clear_api_key"):
+                state.remove_api_key()
+            # A stale worker result for the old generation must be dropped.
+            called = []
+            state._dispatch_if_current(generation, lambda: called.append(True))
+            self.assertEqual(called, [])
+            self.assertIsNone(state.summary)
+
+    def test_rate_limit_message_does_not_promise_immediate_retry(self):
+        from ortracker.api_client import RateLimitError
+        from ortracker.models import RateLimitInfo
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state = make_state(tmpdir)
+            state._handle_rate_limit_error(
+                RateLimitError("slow down", RateLimitInfo(retry_after=12)))
+            self.assertIn("12", state.status_message)
+            self.assertIn("next refresh", state.status_message)
 
 
 class TestConfigSavePermissions(unittest.TestCase):

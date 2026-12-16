@@ -277,6 +277,15 @@ class TestSecurity(unittest.TestCase):
         client = OpenRouterClient("k", 12345)
         self.assertEqual(client._base_url, "https://openrouter.ai/api/v1")
 
+    def test_base_url_rejects_credentials_query_fragment(self):
+        for url in (
+            "https://user:pass@openrouter.ai/api/v1",
+            "https://openrouter.ai/api/v1?x=1",
+            "https://openrouter.ai/api/v1#frag",
+        ):
+            client = OpenRouterClient("k", url)
+            self.assertEqual(client._base_url, "https://openrouter.ai/api/v1")
+
     def test_oversized_chunked_body_rejected(self):
         """A chunked body with no content-length must still be capped."""
         client = OpenRouterClient("test-key")

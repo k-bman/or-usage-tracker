@@ -47,6 +47,7 @@ from PySide6.QtWidgets import (
 )
 
 from .app_state import AppState, AppStatus
+from .config import MAX_REFRESH_INTERVAL_MS
 from .credentials import has_api_key, store_api_key, clear_api_key, retrieve_api_key
 from .usage import format_currency, get_quota_warning_level
 from .models import UsageSummary
@@ -136,10 +137,27 @@ def _tray_tooltip(status: AppStatus, summary: Optional[UsageSummary]) -> str:
     elif quota is not None:
         parts.append("No free-request quota reported")
 
-    if summary.daily_usage and summary.daily_usage.spending:
-        parts.append(f"{format_currency(summary.daily_usage.spending)} today")
+    if summary.daily_usage:
+        if summary.daily_usage.spending:
+            parts.append(f"{format_currency(summary.daily_usage.spending)} today")
+        if summary.daily_usage.total_requests:
+            parts.append(f"{summary.daily_usage.total_requests:,} requests today")
+        if summary.daily_usage.byok_spending:
+            parts.append(
+                f"{format_currency(summary.daily_usage.byok_spending)} BYOK today")
+
+    credits_remaining = _credits_remaining(summary)
+    if credits_remaining is not None:
+        parts.append(f"{format_currency(credits_remaining)} credits remaining")
 
     return " — ".join(parts)
+
+
+def _credits_remaining(summary: UsageSummary) -> Optional[float]:
+    """Return remaining account credits, or None when not reported."""
+    if summary.total_credits is None or summary.total_usage is None:
+        return None
+    return max(0.0, summary.total_credits - summary.total_usage)
 
 
 def _tray_presentation(status: AppStatus, summary: Optional[UsageSummary]) -> tuple[str, str]:
@@ -568,15 +586,25 @@ class MainWindow(QMainWindow):
         numbers_row.addWidget(self._quota_used_label)
         card_layout.addLayout(numbers_row)
 
+        self._stat_usage_label = QLabel()
+        self._stat_usage_label.setStyleSheet("color: #555555;")
+        card_layout.addWidget(self._stat_usage_label)
+
         content_layout.addWidget(self._quota_card)
 
         # --- Footer ---
         footer = QHBoxLayout()
         footer.setContentsMargins(12, 1, 12, 1)
+        self._footer_layout = footer
 
         self._stat_spending_label = QLabel("Spending Today: $0.00")
         self._stat_spending_label.setStyleSheet("color: #555555;")
         footer.addWidget(self._stat_spending_label)
+
+        self._stat_credits_label = QLabel()
+        self._stat_credits_label.setStyleSheet("color: #555555;")
+        self._stat_credits_label.setVisible(False)
+        footer.addWidget(self._stat_credits_label)
 
         footer.addStretch()
 
@@ -585,6 +613,13 @@ class MainWindow(QMainWindow):
         footer.addWidget(self._last_updated_label)
 
         content_layout.addLayout(footer)
+
+        self._stale_warning = QLabel()
+        self._stale_warning.setStyleSheet("color: orange;")
+        self._stale_warning.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self._stale_warning.setWordWrap(True)
+        self._stale_warning.setVisible(False)
+        content_layout.addWidget(self._stale_warning)
 
         self._stack.addWidget(self._content)
 
@@ -618,6 +653,7 @@ class MainWindow(QMainWindow):
             self._clear_stale_indicator()
             self._switch_to_view("loading")
         elif status == AppStatus.READY:
+            self._clear_stale_indicator()
             if summary is not None:
                 self._show_usage(summary)
             self._switch_to_view("content")
@@ -665,17 +701,33 @@ class MainWindow(QMainWindow):
             self._quota_title.setStyleSheet("font-weight: bold; color: #555555;")
             self._quota_remaining_label.setStyleSheet("font-weight: bold; font-size: 1.1em; color: #555555;")
             self._quota_used_label.setStyleSheet("color: #555555;")
+            self._stat_usage_label.setStyleSheet("color: #555555;")
             self._stat_spending_label.setStyleSheet("color: #555555;")
+            self._stat_credits_label.setStyleSheet("color: #555555;")
             self._last_updated_label.setStyleSheet("color: #555555;")
         else:
             self._quota_title.setStyleSheet("font-weight: bold;")
             self._quota_remaining_label.setStyleSheet("font-weight: bold; font-size: 1.1em;")
             self._quota_used_label.setStyleSheet("")
+            self._stat_usage_label.setStyleSheet("")
             self._stat_spending_label.setStyleSheet("")
+            self._stat_credits_label.setStyleSheet("")
             self._last_updated_label.setStyleSheet("")
 
         u = summary.daily_usage
+        self._stat_usage_label.setText(
+            f"Requests today: {u.total_requests:,} "
+            f"({u.free_requests:,} free) · Tokens: {u.total_tokens:,}"
+        )
         self._stat_spending_label.setText(f"Spending Today: {format_currency(u.spending)}")
+
+        credits_remaining = _credits_remaining(summary)
+        if credits_remaining is None:
+            self._stat_credits_label.setVisible(False)
+        else:
+            self._stat_credits_label.setText(
+                f"Credits remaining: {format_currency(credits_remaining)}")
+            self._stat_credits_label.setVisible(True)
 
         updated = summary.fetched_at or datetime.now().astimezone()
         if self._state.config.use_24h_clock:
@@ -686,38 +738,19 @@ class MainWindow(QMainWindow):
 
     def _on_time_format_changed(self):
         """Refresh the last-updated label when clock format toggles."""
-        summary = self._state._summary
+        summary = self._state.summary
         if summary is not None:
             self._show_usage(summary)
 
     def _show_stale_indicator(self, message: str):
-        """Show a warning note below the last-updated label."""
-        if self._stale_warning:
-            self._clear_stale_indicator()
-        self._stale_warning = QLabel(f"⚠ {message}")
-        self._stale_warning.setStyleSheet("color: orange;")
-        self._stale_warning.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        # Replace the updated label in the footer layout
-        self._replace_widget(self._last_updated_label, self._stale_warning)
+        """Show a warning note below the footer without hiding the update time."""
+        self._stale_warning.setText(f"⚠ {message}")
+        self._stale_warning.setVisible(True)
 
     def _clear_stale_indicator(self):
-        """Remove the stale-data warning."""
-        if self._stale_warning is not None:
-            self._replace_widget(self._stale_warning, self._last_updated_label)
-            self._stale_warning.deleteLater()
-            self._stale_warning = None
-
-    def _replace_widget(self, old_widget, new_widget):
-        """Replace a widget in its parent's layout."""
-        parent = old_widget.parentWidget()
-        if parent is None:
-            return
-        layout = parent.layout()
-        if layout is None:
-            return
-        pos = layout.indexOf(old_widget)
-        if pos >= 0:
-            layout.replaceWidget(old_widget, new_widget)
+        """Hide the stale-data warning."""
+        self._stale_warning.clear()
+        self._stale_warning.setVisible(False)
 
     # --- Button callbacks ---
 
@@ -743,6 +776,9 @@ class SettingsDialog(QDialog):
         self._state = state
         self._config = state.config
         self._main_window = parent
+        self._original_dark_theme = self._config.dark_theme
+        self._preview_dark = self._original_dark_theme
+        self._test_in_progress = False
 
         self.setWindowTitle("Settings")
         self.resize(500, 420)
@@ -820,8 +856,8 @@ class SettingsDialog(QDialog):
         self._update_key_status()
 
     def _secondary_text_color(self) -> str:
-        """Return the appropriate secondary text color for current theme."""
-        return "" if self._config.dark_theme else "#555555"
+        """Return the appropriate secondary text color for the previewed theme."""
+        return "" if self._preview_dark else "#555555"
 
     def _build_credentials_form(self) -> QWidget:
         box = QWidget()
@@ -872,10 +908,13 @@ class SettingsDialog(QDialog):
         row = QHBoxLayout()
         row.setSpacing(4)
 
+        max_minutes = max(1, MAX_REFRESH_INTERVAL_MS // 60000)
         self._interval_spin = QSpinBox()
-        self._interval_spin.setRange(1, 120)
+        self._interval_spin.setRange(1, max_minutes)
         self._interval_spin.setSingleStep(1)
-        self._interval_spin.setValue(self._config.refresh_interval_ms // 60000)
+        configured_minutes = int(round(self._config.refresh_interval_ms / 60000))
+        self._interval_spin.setValue(
+            max(1, min(max_minutes, configured_minutes)))
         self._interval_spin.setMaximumWidth(60)
         row.addWidget(self._interval_spin)
 
@@ -938,13 +977,27 @@ class SettingsDialog(QDialog):
         return box
 
     def _on_theme_changed(self, checked: bool):
-        """Update label colors when dark theme is toggled."""
-        self._config.dark_theme = checked
+        """Preview the theme without committing it to the saved config."""
+        self._preview_dark = checked
+        _apply_dark_theme(checked)
         color = self._secondary_text_color()
         # Update all labels that use secondary text color
-        for label in (self._dark_label, self._clock_label, self._interval_label, self._hint_label, self._start_hidden_label):
+        for label in (
+            self._dark_label,
+            self._clock_label,
+            self._interval_label,
+            self._hint_label,
+            self._start_hidden_label,
+        ):
             if label is not None:
                 label.setStyleSheet(f"color: {color};")
+        self._update_key_status()
+
+    def reject(self):
+        """Revert the theme preview and close without saving."""
+        self._config.dark_theme = self._original_dark_theme
+        _apply_dark_theme(self._original_dark_theme)
+        super().reject()
 
     def _update_key_status(self):
         if has_api_key():
@@ -982,27 +1035,28 @@ class SettingsDialog(QDialog):
         )
         import threading
 
-        # Debounce: prevent rapid repeated tests
-        if hasattr(self, '_test_in_progress') and self._test_in_progress:
+        # Debounce: prevent rapid repeated tests until this one completes.
+        if self._test_in_progress:
             return
-        self._test_in_progress = True
-        self._test_button.setEnabled(False)
-        QTimer.singleShot(2000, lambda: setattr(self, '_test_in_progress', False))
-        QTimer.singleShot(2000, lambda: self._test_button.setEnabled(True))
 
         api_key = self._key_entry.text().strip() or (retrieve_api_key() or "")
         if not api_key:
             self._key_status_label.setText("Enter an API key first.")
             self._key_status_label.setStyleSheet("color: red;")
-            self._test_in_progress = False
-            self._test_button.setEnabled(True)
             return
+
+        self._test_in_progress = True
+        self._test_button.setEnabled(False)
         self._key_status_label.setText("Testing connection...")
+        self._key_status_label.setStyleSheet(
+            f"color: {self._secondary_text_color()};")
+        dispatcher = _get_dispatcher()
 
         def test_cb():
             result = None
             try:
-                client = OpenRouterClient(api_key)
+                client = OpenRouterClient(
+                    api_key, self._state.config.api_base_url)
                 client.get_current_key()
                 result = (True, "")
             except (AuthenticationError, PermissionError) as e:
@@ -1027,10 +1081,19 @@ class SettingsDialog(QDialog):
                     msg = msg.replace(api_key, "[REDACTED]")
                 result = (False, f"Network error: {msg}")
 
+            success, message = result
+
+            def finish():
+                self._test_in_progress = False
+                try:
+                    self._test_button.setEnabled(True)
+                    self._on_test_result(success, message)
+                except RuntimeError:
+                    # Dialog was destroyed while the request was in flight.
+                    pass
+
             # Dispatch result back to the main thread
-            _get_dispatcher().dispatch_signal.emit(
-                lambda: self._on_test_result(result[0], result[1])
-            )
+            dispatcher.dispatch_signal.emit(finish)
 
         threading.Thread(target=test_cb, daemon=True).start()
 

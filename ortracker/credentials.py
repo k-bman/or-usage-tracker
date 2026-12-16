@@ -17,9 +17,14 @@ KEYRING_ACCOUNT = "default"
 def store_api_key(api_key: str) -> None:
     """Store the OpenRouter Management API key in the system keyring.
 
-    If a previous key exists, it will be replaced.
+    If a previous key exists, it will be replaced. Whitespace-only keys are
+    rejected rather than stored as an empty secret.
     """
+    if not isinstance(api_key, str):
+        raise ValueError("API key must be a string")
     api_key = api_key.strip()
+    if not api_key:
+        raise ValueError("API key must not be empty")
     keyring.set_password(SERVICE_NAME, KEYRING_ACCOUNT, api_key)
 
 

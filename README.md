@@ -244,7 +244,7 @@ Tray behavior:
   at 80%+, red at 90%+, grey with no key configured or while loading, red on
   error.
 - The tooltip carries the numbers (e.g. `750 free requests remaining
-  (250 / 1,000) · $1.23 today`).
+  (250 / 1,000) — $1.23 today — 42 requests today — $99.00 credits remaining`).
 - Menu: **Show Dashboard**, **Refresh Now**, **Settings…**, **Quit**.
 
 ### Optional Hyprland integration
@@ -370,8 +370,10 @@ Settings are saved automatically when you click **Apply**, and persist between s
 The main window shows:
 
 - **Free Model Requests**: A progress bar with remaining count and used/total ratio (e.g., "750 remaining", "(250 / 1,000)")
+- **Requests today / Tokens**: total requests, free requests, and total tokens
 - **Spending Today**: USD cost of today's usage
-- **Updated**: Time of last successful fetch (HH:MM format)
+- **Credits remaining**: lifetime credits minus lifetime usage, when available
+- **Updated**: Time of last successful fetch (12-hour by default; 24-hour when enabled)
 
 The progress bar color indicates quota usage level:
 
@@ -472,7 +474,7 @@ install-time verification, and the tests belong to development and CI.
 
 ### Continuous integration
 
-`.github/workflows/tests.yml` runs the suite on Python 3.10–3.13 for every
+`.github/workflows/tests.yml` runs the suite on Python 3.10–3.14 for every
 push and pull request, plus a history-wide secret scan with
 [gitleaks](https://github.com/gitleaks/gitleaks).
 

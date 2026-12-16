@@ -7,8 +7,8 @@ This module contains all the non-GUI logic for:
 - Handling timezone/date-boundary cases correctly
 """
 
-import re
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Dict, List, Optional
 
 from .models import (
@@ -23,31 +23,27 @@ from .models import (
 # This is documented at https://openrouter.ai/docs/guides/routing/model-variants/free
 _FREE_MODEL_SUFFIX = ":free"
 
-# Regex to match free model slugs: any slug ending in ":free"
-_FREE_MODEL_RE = re.compile(r":free$")
 
-
-def is_free_model(model_slug: str) -> bool:
+def is_free_model(model_slug: Any) -> bool:
     """Determine whether a model slug refers to a free-model variant.
 
-    Free models on OpenRouter use the ```:free`` catalog variant, appended to
+    Free models on OpenRouter use the ``:free`` catalog variant, appended to
     the model slug (e.g. ``openai/gpt-4o:free``). Per OpenRouter docs, the
     free version appears as its own entry with its own pricing.
 
-    Some responses may use ``model_permaslug`` or a full name; we check both
-    the primary slug and the permaslug fields.
+    Non-string values from malformed API responses are treated as non-free.
     """
-    if not model_slug:
+    if not isinstance(model_slug, str) or not model_slug:
         return False
-    return model_slug.endswith(_FREE_MODEL_SUFFIX) or bool(_FREE_MODEL_RE.search(model_slug))
+    return model_slug.endswith(_FREE_MODEL_SUFFIX)
 
 
 def utc_date_string(dt: Optional[datetime] = None) -> str:
     """Return the current UTC date as a YYYY-MM-DD string.
 
-    If ``dt`` is provided, treats it as a naive local datetime (or aware)
-    and converts to UTC first, then returns the UTC date string.
-    This ensures consistency with OpenRouter's UTC-based date filters.
+    If ``dt`` is provided, aware datetimes are converted to UTC; naive
+    datetimes are assumed to already be UTC. Returns the resulting UTC date
+    string, ensuring consistency with OpenRouter's UTC-based date filters.
     """
     if dt is None:
         return datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -140,8 +136,7 @@ def aggregate_daily_usage(
     Parameters
     ----------
     activity_items
-        List of activity dicts as returned by ``GET /api/v1/activity`` or
-        parsed from the analytics query endpoint.
+        List of activity dicts as returned by ``GET /api/v1/activity``.
     date_str
         UTC date string (YYYY-MM-DD). If provided, filters items to that date.
         If ``None``, no date filtering is applied (all items aggregated).
@@ -167,8 +162,9 @@ def aggregate_daily_usage(
         if date_str and item_date != date_str:
             continue
 
-        model = item.get("model", "") or item.get("model_permaslug", "")
-        is_free = is_free_model(model)
+        model = item.get("model")
+        permaslug = item.get("model_permaslug")
+        is_free = is_free_model(model) or is_free_model(permaslug)
 
         reqs = _safe_int(item.get("requests", 0))
         total_requests += reqs
@@ -196,57 +192,6 @@ def aggregate_daily_usage(
         spending=spending,
         byok_spending=byok_spending,
     )
-
-
-def parse_analytics_query_response(data: Any) -> List[Dict[str, Any]]:
-    """Parse the response from ``POST /api/v1/analytics/query``.
-
-    The analytics query returns rows in ``data.data.data`` (nested structure).
-    Returns a flat list of row dicts. Returns empty list on malformed input.
-    """
-    if not isinstance(data, dict):
-        return []
-
-    inner = data.get("data", {})
-    if not isinstance(inner, dict):
-        rows = data.get("data", [])
-        if isinstance(rows, list):
-            return [r for r in rows if isinstance(r, dict)]
-        return []
-
-    rows = inner.get("data", [])
-    if not isinstance(rows, list):
-        return []
-    return [r for r in rows if isinstance(r, dict)]
-
-
-def parse_analytics_row(row: Dict[str, Any]) -> Dict[str, Any]:
-    """Normalize an analytics query row to a common dict format.
-
-    Analytics query rows use ``date__day`` or ``date`` as the date field,
-    ``request_count`` instead of ``requests``, and may have cost as ``cost``
-    instead of ``usage``. This function normalizes these to the activity format.
-    """
-    normalized = dict(row)
-    # Normalize date field
-    if "date__day" in normalized and "date" not in normalized:
-        normalized["date"] = normalized["date__day"]
-    # Normalize request_count to requests
-    if "request_count" in normalized and "requests" not in normalized:
-        normalized["requests"] = normalized["request_count"]
-    # Normalize cost to usage if usage not present
-    if "cost" in normalized and "usage" not in normalized:
-        normalized["usage"] = normalized["cost"]
-    # Normalize token fields
-    if "total_tokens" not in normalized:
-        prompt = normalized.get("prompt_tokens")
-        completion = normalized.get("completion_tokens")
-        if prompt is not None and completion is not None:
-            try:
-                normalized["total_tokens"] = int(prompt) + int(completion)
-            except (ValueError, TypeError):
-                pass
-    return normalized
 
 
 def parse_credits_response(data: Any) -> Dict[str, float]:
@@ -290,10 +235,15 @@ def build_usage_summary(
     # Determine free model quota from API keys
     free_limit = configured_free_limit
     free_used = daily_usage.free_requests
-    free_remaining = max(0, free_limit - free_used)
+    free_remaining = free_limit - free_used
     quota_source = "config"
 
-    regular_keys = [k for k in keys if not k.is_management_key and not k.is_provisioning_key]
+    regular_keys = [
+        k for k in keys
+        if not k.is_management_key
+        and not k.is_provisioning_key
+        and not k.disabled
+    ]
     if regular_keys:
         # Sum across all regular API keys
         total_free_limit = sum(k.free_model_limit for k in regular_keys)
@@ -371,28 +321,42 @@ def parse_rate_limit_headers(headers: Dict[str, str]) -> RateLimitInfo:
     and ``Retry-After``.
     """
     info = RateLimitInfo()
-    limit = headers.get("X-RateLimit-Limit") or headers.get("x-ratelimit-limit")
+    # HTTP header names are case-insensitive; normalize so any casing works
+    # whether the caller passed a requests CaseInsensitiveDict or a plain dict.
+    lowered = {
+        str(key).lower(): value for key, value in (headers or {}).items()
+    }
+    limit = lowered.get("x-ratelimit-limit")
     if limit:
         parsed = _try_int(limit)
         if parsed is not None:
             info.limit = parsed
-    remaining = headers.get("X-RateLimit-Remaining") or headers.get("x-ratelimit-remaining")
+    remaining = lowered.get("x-ratelimit-remaining")
     if remaining:
         parsed = _try_int(remaining)
         if parsed is not None:
             info.remaining = parsed
-    reset = headers.get("X-RateLimit-Reset") or headers.get("x-ratelimit-reset")
+    reset = lowered.get("x-ratelimit-reset")
     if reset:
         try:
             reset_ts = float(reset)
             info.reset = datetime.fromtimestamp(reset_ts, tz=timezone.utc)
         except (ValueError, OSError, OverflowError):
             pass
-    retry_after = headers.get("Retry-After") or headers.get("retry-after")
+    retry_after = lowered.get("retry-after")
     if retry_after:
         parsed = _try_int(retry_after)
         if parsed is not None:
             info.retry_after = parsed
+        else:
+            try:
+                retry_dt = parsedate_to_datetime(str(retry_after))
+                if retry_dt.tzinfo is None:
+                    retry_dt = retry_dt.replace(tzinfo=timezone.utc)
+                delta = (retry_dt - datetime.now(timezone.utc)).total_seconds()
+                info.retry_after = max(0, int(delta))
+            except (TypeError, ValueError, OverflowError):
+                pass
     return info
 
 

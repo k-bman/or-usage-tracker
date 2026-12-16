@@ -2,6 +2,7 @@
 
 import contextlib
 import json
+import math
 import os
 import tempfile
 from pathlib import Path
@@ -32,7 +33,12 @@ def _coerce_bool(value):
 def _coerce_int(value, minimum=None, maximum=None):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    ivalue = int(value)
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    try:
+        ivalue = int(value)
+    except (ValueError, OverflowError):
+        return None
     if minimum is not None:
         ivalue = max(minimum, ivalue)
     if maximum is not None:
@@ -88,9 +94,9 @@ class Config:
         if not self._path.exists():
             return self
         try:
-            with open(self._path, "r") as f:
+            with open(self._path, "r", encoding="utf-8") as f:
                 stored = json.load(f)
-        except (json.JSONDecodeError, OSError):
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError, OSError):
             return self
         if not isinstance(stored, dict):
             return self
