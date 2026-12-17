@@ -62,13 +62,37 @@ DESKTOP_FILE_NAME = "or-usage-tracker"
 APP_ICON_PATH = (
     Path(__file__).resolve().parent / "assets" / "icons" / "or-usage-tracker.svg"
 )
+APP_ICON_ICO_PATH = APP_ICON_PATH.with_suffix(".ico")
+
+
+def _apply_windows_app_user_model_id() -> None:
+    """Give Windows a stable taskbar identity for grouping and its icon.
+
+    No-op on other platforms and best-effort on Windows, where shell APIs may
+    be unavailable in unusual environments.
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        shell32 = ctypes.windll.shell32
+        setter = shell32.SetCurrentProcessExplicitAppUserModelID
+        setter.argtypes = [ctypes.c_wchar_p]
+        setter.restype = ctypes.c_long
+        setter("k-bman.or-usage-tracker")
+    except Exception:
+        pass
 
 
 def _apply_desktop_file_name() -> None:
-    """Set the desktop entry name used as the window class/app id.
+    """Set the platform desktop identity used by window managers and taskbar.
 
-    Must be called before the QApplication instance is created.
+    Must be called before the QApplication instance is created. The desktop
+    file name doubles as the Wayland app id / X11 window class; Windows uses
+    an explicit AppUserModelID instead.
     """
+    _apply_windows_app_user_model_id()
     QGuiApplication.setDesktopFileName(DESKTOP_FILE_NAME)
 
 
@@ -147,9 +171,17 @@ def _quota_ring_pixmap(size: int, color: str, *, tile: bool = False) -> QPixmap:
 
 def _app_icon() -> QIcon:
     """Return the application icon, falling back to a painted mark."""
-    icon = QIcon(str(APP_ICON_PATH))
-    if not icon.isNull():
-        return icon
+    if sys.platform == "win32":
+        candidates = (APP_ICON_ICO_PATH, APP_ICON_PATH)
+    else:
+        candidates = (APP_ICON_PATH, APP_ICON_ICO_PATH)
+
+    for path in candidates:
+        if not path.is_file():
+            continue
+        icon = QIcon(str(path))
+        if not icon.isNull():
+            return icon
 
     icon = QIcon()
     for size in (16, 24, 32, 48, 64, 128, 256):
@@ -165,7 +197,7 @@ TRAY_COLOR_WARNING = "#e0a800"
 TRAY_COLOR_CRITICAL = "#e02a2a"
 TRAY_COLOR_IDLE = "#666666"
 
-TRAY_ICON_SIZE = 22
+TRAY_ICON_SIZE = 16 if sys.platform == "win32" else 22
 TRAY_LIVENESS_CHECK_MS = 15000
 
 

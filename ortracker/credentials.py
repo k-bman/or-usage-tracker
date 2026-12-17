@@ -1,9 +1,10 @@
 """Secure credential storage using the `keyring` library.
 
-Stores the OpenRouter API key in the desktop's native keyring.
+Stores the OpenRouter API key in the desktop's native credential store.
 The `keyring` library abstracts the backend: it uses
 - GNOME Keyring (Secret Service API) on GNOME / Cinnamon
 - KWallet on KDE Plasma
+- Windows Credential Manager on Windows
 """
 
 from typing import Optional

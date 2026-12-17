@@ -26,9 +26,19 @@ def _notify(message: str) -> None:
     GUI file managers ("Run as a Program" in Nautilus) discard stdout/stderr,
     so fatal errors would otherwise be completely invisible. Only used when
     stderr is not a terminal, so terminal users just read the message.
+
+    Windows GUI launchers may not have a stderr stream at all, so handle
+    ``sys.stderr is None`` as well.
     """
     try:
-        if sys.stderr.isatty():
+        if sys.stderr is not None and sys.stderr.isatty():
+            return
+        if sys.platform == "win32":
+            import ctypes
+
+            ctypes.windll.user32.MessageBoxW(
+                0, message, "OR Usage Tracker", 0x10
+            )
             return
         if shutil.which("zenity"):
             subprocess.run(
@@ -60,16 +70,28 @@ try:
     import requests  # noqa: F401
 except ImportError as exc:
     missing = getattr(exc, "name", None) or str(exc)
+    if sys.platform == "win32":
+        help_text = (
+            "Install the dependencies from the project folder:\n"
+            "  py -m pip install .\n\n"
+            "Then launch the app with:\n"
+            "  ortracker"
+        )
+    else:
+        help_text = (
+            "Run the app with an interpreter that has it:\n"
+            "  ortracker\n"
+            "  (or: ./run, which prefers the project virtualenv when it has one)\n\n"
+            "If neither has it yet, install the dependencies first:\n"
+            "  ./install.sh --venv"
+        )
     message = (
         f"A required dependency is missing for {sys.executable}: {missing}.\n\n"
         f"Python interpreter: {sys.executable}\n\n"
-        "Run the app with an interpreter that has it:\n"
-        "  ortracker\n"
-        "  (or: ./run, which prefers the project virtualenv when it has one)\n\n"
-        "If neither has it yet, install the dependencies first:\n"
-        "  ./install.sh --venv"
+        f"{help_text}"
     )
-    print(message, file=sys.stderr)
+    if sys.stderr is not None:
+        print(message, file=sys.stderr)
     _notify(message)
     sys.exit(1)
 

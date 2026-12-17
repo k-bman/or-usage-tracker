@@ -239,6 +239,7 @@ class TestNoUrllibFallback(unittest.TestCase):
 class TestSecurity(unittest.TestCase):
     """Tests for security-related behaviors."""
 
+    @unittest.skipIf(os.name == "nt", "POSIX mode bits are not available on Windows")
     def test_config_file_permissions_secure(self):
         """Config file must be written with 0600 permissions."""
         tmpdir = tempfile.mkdtemp()

@@ -4,8 +4,10 @@ import contextlib
 import json
 import math
 import os
+import sys
 import tempfile
 from pathlib import Path
+from typing import Mapping, Optional
 
 from .models import UsageSummary
 
@@ -18,9 +20,31 @@ APP_NAME = "ortracker"
 ORG_NAME = "or-usage-tracker"
 DEFAULT_START_HIDDEN = False
 
-CONFIG_DIR = Path(
-    os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))
-) / APP_NAME
+
+def default_config_dir(
+    platform: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Path:
+    """Return the per-user configuration directory for this platform.
+
+    Linux/BSD follow the XDG Base Directory spec; Windows uses
+    ``%APPDATA%\\ortracker`` (normally ``%USERPROFILE%\\AppData\\Roaming``).
+    """
+    if platform is None:
+        platform = sys.platform
+    if env is None:
+        env = os.environ
+
+    if platform.startswith("win"):
+        base = env.get("APPDATA")
+        if not base:
+            base = str(Path.home() / "AppData" / "Roaming")
+    else:
+        base = env.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / APP_NAME
+
+
+CONFIG_DIR = default_config_dir()
 CONFIG_FILE = CONFIG_DIR / "config.json"
 
 
@@ -51,7 +75,7 @@ def _coerce_str(value):
 
 
 class Config:
-    """Manages application configuration persisted as JSON in the XDG config dir."""
+    """Manages application configuration persisted as JSON in the user config dir."""
 
     FREE_LIMIT_KEY = "free_model_daily_limit"
     REFRESH_INTERVAL_KEY = "refresh_interval_ms"
@@ -72,8 +96,8 @@ class Config:
         TRACK_FREE_KEY: _coerce_bool,
     }
 
-    def __init__(self, path: Path = CONFIG_FILE):
-        self._path = path
+    def __init__(self, path: Optional[Path] = None):
+        self._path = Path(path) if path is not None else default_config_dir() / "config.json"
         self._data = self._load_defaults()
 
     def _load_defaults(self):
@@ -114,15 +138,18 @@ class Config:
         """Persist configuration to disk with restrictive permissions.
 
         Writes to a temp file and renames into place so a symlinked target is
-        not followed, then chmods explicitly because the mode passed to
-        ``os.open`` only applies when creating a new file.
+        not followed, then preserves restrictive mode explicitly on POSIX
+        because the mode passed to ``os.open`` only applies when creating a new
+        file. Windows has no POSIX mode bits; the new file inherits the user's
+        profile ACLs.
         """
         self._path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=str(self._path.parent), prefix=".config-")
         try:
             with os.fdopen(fd, "w") as f:
                 json.dump(self._data, f, indent=2)
-            os.chmod(tmp, 0o600)
+            if os.name != "nt":
+                os.chmod(tmp, 0o600)
             os.replace(tmp, self._path)
         except BaseException:
             with contextlib.suppress(OSError):

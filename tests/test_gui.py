@@ -69,6 +69,34 @@ class TestMainWindowCreation:
         assert APP_ICON_PATH.is_file()
         assert APP_ICON_PATH.suffix == ".svg"
 
+    def test_windows_icon_asset_is_multi_size_ico(self):
+        from ortracker.gui import APP_ICON_ICO_PATH
+
+        assert APP_ICON_ICO_PATH.is_file()
+        data = APP_ICON_ICO_PATH.read_bytes()
+        assert data[:4] == b"\x00\x00\x01\x00"
+        count = int.from_bytes(data[4:6], "little")
+        assert count == 7
+        sizes = []
+        for index in range(count):
+            entry = data[6 + index * 16: 6 + (index + 1) * 16]
+            width = entry[0] or 256
+            height = entry[1] or 256
+            sizes.append((width, height))
+        assert sizes == [
+            (16, 16), (24, 24), (32, 32), (48, 48),
+            (64, 64), (128, 128), (256, 256),
+        ]
+
+    def test_app_icon_loads_on_windows(self, app, monkeypatch):
+        from PySide6.QtCore import QSize
+        from ortracker import gui
+
+        monkeypatch.setattr(gui.sys, "platform", "win32")
+        icon = gui._app_icon()
+        assert not icon.isNull()
+        assert QSize(256, 256) in icon.availableSizes()
+
     def test_window_size(self, main_window):
         assert main_window.width() == 420
         assert main_window.height() == 260
@@ -587,6 +615,46 @@ class TestDesktopFileName:
 
         desktop = Path(__file__).resolve().parent.parent / "or-usage-tracker.desktop"
         assert "Icon=or-usage-tracker" in desktop.read_text()
+
+    def test_windows_app_user_model_id_is_applied(self, app, monkeypatch):
+        from types import SimpleNamespace
+        import sys
+        from ortracker import gui
+
+        calls = []
+
+        class FakeSetter:
+            argtypes = None
+            restype = None
+
+            def __call__(self, app_id):
+                calls.append((self.argtypes, self.restype, app_id))
+                return 0
+
+        fake_setter = FakeSetter()
+        fake_ctypes = SimpleNamespace(
+            windll=SimpleNamespace(
+                shell32=SimpleNamespace(
+                    SetCurrentProcessExplicitAppUserModelID=fake_setter)),
+            c_wchar_p=object,
+            c_long=int,
+        )
+        monkeypatch.setitem(sys.modules, "ctypes", fake_ctypes)
+        monkeypatch.setattr(gui.sys, "platform", "win32")
+        gui._apply_windows_app_user_model_id()
+        assert calls == [([object], int, "k-bman.or-usage-tracker")]
+
+    def test_windows_app_user_model_id_is_noop_elsewhere(self, app, monkeypatch):
+        from ortracker import gui
+
+        monkeypatch.setattr(gui.sys, "platform", "linux")
+        gui._apply_windows_app_user_model_id()
+
+    def test_tray_icon_size_matches_platform(self):
+        import sys
+        from ortracker.gui import TRAY_ICON_SIZE
+
+        assert TRAY_ICON_SIZE == (16 if sys.platform == "win32" else 22)
 
 
 def _summary(used=250, limit=1000, spending=0.0):

@@ -6,6 +6,7 @@ generation check, and the per-key validation applied when loading config.
 
 import json
 import os
+import sys
 import tempfile
 import threading
 import unittest
@@ -13,7 +14,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from ortracker.app_state import AppState
-from ortracker.config import Config
+from ortracker.config import Config, default_config_dir
 
 
 def make_state(tmpdir):
@@ -336,14 +337,16 @@ class TestStateErrorsAndRaces(unittest.TestCase):
 
 
 class TestConfigSavePermissions(unittest.TestCase):
-    """save() must write 0600 and must not follow a symlink."""
+    """On POSIX, save() writes 0600 and must not follow a symlink."""
 
+    @unittest.skipIf(os.name == "nt", "POSIX mode bits are not available on Windows")
     def test_permissions_are_0600(self):
         tmpdir = tempfile.mkdtemp()
         path = Path(tmpdir) / "config.json"
         Config(path=path).save()
         self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
 
+    @unittest.skipIf(os.name == "nt", "POSIX mode bits are not available on Windows")
     def test_existing_loose_permissions_are_tightened(self):
         tmpdir = tempfile.mkdtemp()
         path = Path(tmpdir) / "config.json"
@@ -352,6 +355,7 @@ class TestConfigSavePermissions(unittest.TestCase):
         Config(path=path).save()
         self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
 
+    @unittest.skipIf(os.name == "nt", "symlink creation may require extra privileges on Windows")
     def test_does_not_follow_symlink(self):
         tmpdir = tempfile.mkdtemp()
         target = Path(tmpdir) / "target.json"
@@ -362,6 +366,50 @@ class TestConfigSavePermissions(unittest.TestCase):
         # the symlink is replaced, the target is left alone
         self.assertFalse(link.is_symlink())
         self.assertEqual(target.read_text(), "{}")
+
+
+class TestConfigLocation(unittest.TestCase):
+    """The default config path follows the platform's convention."""
+
+    def test_windows_uses_appdata(self):
+        tmpdir = tempfile.mkdtemp()
+        path = default_config_dir(
+            platform="win32", env={"APPDATA": tmpdir})
+        self.assertEqual(path, Path(tmpdir) / "ortracker")
+
+    def test_windows_falls_back_to_user_profile(self):
+        fake_home = Path(tempfile.mkdtemp())
+        with patch("ortracker.config.Path.home", return_value=fake_home):
+            path = default_config_dir(platform="win32", env={})
+        self.assertEqual(
+            path, fake_home / "AppData" / "Roaming" / "ortracker")
+
+    def test_linux_uses_xdg_config_home(self):
+        tmpdir = tempfile.mkdtemp()
+        path = default_config_dir(
+            platform="linux", env={"XDG_CONFIG_HOME": tmpdir})
+        self.assertEqual(path, Path(tmpdir) / "ortracker")
+
+    def test_linux_empty_xdg_falls_back_to_home(self):
+        fake_home = Path(tempfile.mkdtemp())
+        with patch("ortracker.config.Path.home", return_value=fake_home):
+            path = default_config_dir(
+                platform="linux", env={"XDG_CONFIG_HOME": ""})
+        self.assertEqual(path, fake_home / ".config" / "ortracker")
+
+    def test_config_uses_resolved_default_path(self):
+        tmpdir = tempfile.mkdtemp()
+        with patch("ortracker.config.sys.platform", "win32"), \
+                patch.dict(os.environ, {"APPDATA": tmpdir}):
+            cfg = Config()
+            self.assertEqual(cfg._path, Path(tmpdir) / "ortracker" / "config.json")
+            cfg.free_model_daily_limit = 42
+            cfg.save()
+            self.assertEqual(
+                Config(path=Path(tmpdir) / "ortracker" / "config.json").load()
+                .free_model_daily_limit,
+                42,
+            )
 
 
 if __name__ == "__main__":

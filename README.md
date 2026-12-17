@@ -1,6 +1,6 @@
 # OR Usage Tracker
 
-A lightweight Linux desktop application for tracking your OpenRouter API usage and free request limits.
+A lightweight cross-platform desktop application for tracking your OpenRouter API usage and free request limits.
 
 Unofficial. Not affiliated with or endorsed by OpenRouter.
 
@@ -50,15 +50,15 @@ virtualenv, the config and, when you confirm the prompt, the stored API key).
 - **Keyboard shortcuts**: Ctrl+R to refresh, Ctrl+, for settings, Ctrl+Q to quit
 - **Secure credential storage**: Uses the `keyring` library with native system keyring backends
 - **Error resilience**: Shows last-known data when offline, clear error states
-- **Cross-desktop**: Works on GNOME, KDE Plasma, Cinnamon, Hyprland/Sway, and other Linux desktops (Wayland and X11)
+- **Cross-desktop**: Works on GNOME, KDE Plasma, Cinnamon, Hyprland/Sway, other Linux desktops (Wayland and X11), and Windows 10/11
 
 ## Requirements
 
-- Linux (GNOME, KDE Plasma, Cinnamon, Hyprland/Sway, or other desktops)
+- Linux (GNOME, KDE Plasma, Cinnamon, Hyprland/Sway, or other desktops) or Windows 10/11
 - Python 3.10+
-- A working keyring daemon (GNOME Keyring, KWallet) for credential storage
-- Qt's native libraries — already present on any desktop system; only a bare
-  server or container needs them installed explicitly (see below)
+- A working credential store: GNOME Keyring / KWallet on Linux, Windows Credential Manager on Windows
+- On Linux: Qt's native libraries — already present on any desktop system; only a bare
+  server or container needs them installed explicitly (see below). On Windows the PySide6 wheel bundles everything it needs.
 
 Python dependencies (**PySide6**, `keyring`, `requests`) come either from your
 distribution's packages (native mode) or from a project virtualenv (venv
@@ -66,7 +66,37 @@ mode), so nothing is ever installed into your system Python.
 
 ## Installation
 
-### System packages
+### Windows
+
+From PowerShell in the project directory:
+
+```powershell
+py -m venv .venv
+.\.venv\Scripts\python -m pip install --upgrade pip
+.\.venv\Scripts\python -m pip install -e .
+.\.venv\Scripts\ortracker.exe
+```
+
+`ortracker` is installed as a GUI script, so on Windows it launches without a
+console window. The API key is stored in Windows Credential Manager and
+settings are saved to `%APPDATA%\ortracker\config.json`. The custom ring icon
+is embedded in the package, including the multi-size `.ico` used by Windows
+taskbar and shortcut integration.
+
+To build a standalone windowed executable (optional, requires PyInstaller):
+
+```powershell
+.\.venv\Scripts\python -m pip install pyinstaller
+.\.venv\Scripts\pyinstaller --windowed --name OR-Usage-Tracker `
+  --icon ortracker\assets\icons\or-usage-tracker.ico `
+  --collect-data ortracker run.py
+```
+
+The result is under `dist\OR-Usage-Tracker\`. The Linux installer and desktop
+entry (`install.sh`, `uninstall.sh`, and `or-usage-tracker.desktop`) are not
+used on Windows.
+
+### Linux system packages
 
 Qt's native libraries are needed either way — pip can supply the Python
 bindings but *not* these. On a desktop system they are already present; on a
@@ -98,7 +128,7 @@ the dependencies and falls back to venv mode on its own. For native Wayland
 rendering rather than XWayland, install the Qt Wayland plugin too
 (`qt6-wayland`); the installer warns if it is missing.
 
-### Install
+### Linux install
 
 ```bash
 git clone https://github.com/k-bman/or-usage-tracker.git
@@ -218,7 +248,8 @@ If a key lookup ever hangs, your keyring is probably locked — log out and back
 
 ### System tray
 
-The tray icon is a `StatusNotifierItem` (the protocol GTK/Qt apps use on
+On Windows the app uses the native notification area automatically. On Linux
+the tray icon is a `StatusNotifierItem` (the protocol GTK/Qt apps use on
 Wayland), which means **something on the bus has to host tray icons**. Your
 Omarchy bar does exactly that — quickshell owns both
 `org.kde.StatusNotifierWatcher` and a `org.kde.StatusNotifierHost-*`, and the
@@ -316,6 +347,7 @@ Pick whichever fits:
 | Command | When to use |
 |---------|-------------|
 | `ortracker` | Anywhere, after `./install.sh` (symlinked into `~/.local/bin`) |
+| `.\.venv\Scripts\ortracker.exe` | Windows venv install (no console window) |
 | App menu | "OR Usage Tracker" from your desktop launcher |
 | `./run` | From the project directory, or "Run as a Program" in a file manager |
 | `./.venv/bin/python run.py` | venv mode only, if you prefer to be explicit |
@@ -325,10 +357,11 @@ exists and otherwise uses the system interpreter — so the same commands work
 in either installation mode.
 
 `run.py` is a plain launcher: it uses whichever interpreter invoked it and
-fails with an actionable message if that interpreter has no PySide6 (it also
-shows the error as a desktop notification, since file managers discard
-stderr). Use `ortracker` or `./run` so the project's virtualenv is picked up
-automatically.
+fails with an actionable message if that interpreter has no PySide6. On Linux
+it also shows the error as a desktop notification, and on Windows as a native
+message box, since GUI launchers discard stderr. Use `ortracker` or `./run` on
+Linux, or `.\.venv\Scripts\ortracker.exe` on Windows, so the right interpreter
+is picked up automatically.
 
 ### First-time setup: Configuring credentials
 
@@ -365,7 +398,7 @@ Configurable options (in Settings):
 | 24-hour clock | Off | Use 24-hour time format for "Last Updated" |
 | Start hidden in tray | Off | Start in the system tray instead of opening the window (ignored when no tray is available) |
 
-Settings are saved automatically when you click **Apply**, and persist between sessions via a config file at `~/.config/ortracker/config.json`.
+Settings are saved automatically when you click **Apply**, and persist between sessions via a config file at `~/.config/ortracker/config.json` on Linux or `%APPDATA%\ortracker\config.json` on Windows.
 
 ### Display
 
@@ -399,7 +432,7 @@ or-usage-tracker/
 ├── ortracker/
 │   ├── __init__.py          # Package marker
 │   ├── __main__.py          # Module entry point (python -m ortracker)
-│   ├── config.py            # Configuration (JSON in ~/.config/ortracker/)
+│   ├── config.py            # Configuration (JSON in user config dir; %APPDATA% on Windows)
 │   ├── credentials.py       # Secure credential storage via keyring library
 │   ├── api_client.py        # OpenRouter REST API client
 │   ├── usage.py             # Data parsing, aggregation, quota calculations
@@ -416,8 +449,8 @@ or-usage-tracker/
 │   ├── test_api_client.py   # API client tests
 │   ├── test_state_config.py # Config, state and credential tests
 │   └── test_gui.py          # PySide6 GUI and system tray tests (pytest-qt)
-├── run                      # Launcher: prefers ./.venv, else the system Python
 ├── run.py                   # Standalone launcher (uses the invoking interpreter)
+├── run                      # Linux launcher: prefers ./.venv, else the system Python
 ├── install.sh               # Installer (native or venv mode; desktop entry, launcher)
 ├── uninstall.sh             # Uninstaller script (--purge for a full removal)
 └── or-usage-tracker.desktop # Desktop entry file
@@ -463,6 +496,14 @@ If `/keys` or `/activity` endpoints fail (requires Management key), the app fall
 ./.venv/bin/python -m pytest tests/ -q
 ```
 
+On Windows:
+
+```powershell
+py -m venv .venv
+.\.venv\Scripts\python -m pip install -e ".[dev]"
+.\.venv\Scripts\python -m pytest tests/ -q
+```
+
 The tests always run headless: `tests/conftest.py` forces
 `QT_QPA_PLATFORM=offscreen` before Qt loads, so the GUI tests never open windows
 on your real desktop session (a desktop environment may export
@@ -475,9 +516,9 @@ install-time verification, and the tests belong to development and CI.
 
 ### Continuous integration
 
-`.github/workflows/tests.yml` runs the suite on Python 3.10–3.14 for every
-push and pull request, plus a history-wide secret scan with
-[gitleaks](https://github.com/gitleaks/gitleaks).
+`.github/workflows/tests.yml` runs the suite on Linux for Python 3.10–3.14 and
+on Windows for Python 3.10 and 3.14 on every push and pull request, plus a
+history-wide secret scan with [gitleaks](https://github.com/gitleaks/gitleaks).
 
 ### Secret scanning locally
 
@@ -558,10 +599,12 @@ python3 -c "import keyring; keyring.delete_password('ortracker', 'default')"
 
 | Symptom | Fix |
 |---------|-----|
-| `No module named PySide6` | install the packages for your distro, or run `./install.sh --venv` |
-| `libEGL.so.1: cannot open shared object file` | Qt's native libraries are missing; see [System packages](#system-packages) |
+| `No module named PySide6` | install the packages for your distro, or run `./install.sh --venv`; on Windows run `.\.venv\Scripts\python -m pip install -e .` |
+| `libEGL.so.1: cannot open shared object file` | Qt's native libraries are missing; see [Linux system packages](#linux-system-packages) |
 | Venv stopped working after an OS upgrade | expected: a project venv symlinks `/usr/bin/python3`, so a Python upgrade breaks it. Re-run `./install.sh --venv`, or use native mode |
 | Nothing happens when double-clicking `run.py` | the shebang uses the system Python; use `./run` ("Run as a Program") or the app menu instead |
+| `'ortracker'` is not recognized on Windows | run `.\.venv\Scripts\ortracker.exe` directly, or use the optional PyInstaller build |
+| Windows taskbar shows the generic Python icon | launch the installed entry point / standalone build rather than a bare `python` process; the app sets its own AppUserModelID and `.ico` icon |
 | App opens as a black or blank window | try `QT_QPA_PLATFORM=xcb` |
 | Keyring prompt on every launch | keyring is locked; log out and back in |
 | `keyring` backend is `fail` | install `gnome-keyring` and ensure `pam_gnome_keyring.so auto_start` is in `/etc/pam.d/*` |
