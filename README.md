@@ -41,7 +41,7 @@ virtualenv, the config and, when you confirm the prompt, the stored API key).
 
 - **Free-model quota tracking**: See how many of your daily free-model requests are used / remaining / limit — or turn it off if you only use paid models
 - **Daily usage summary**: Spending
-- **System tray icon**: Live dot colored by quota state (green/amber/red) with the numbers in its tooltip
+- **Custom quota-ring icon**: Installed for the titlebar/task switcher and used in the tray, colored by quota state (green/amber/red) with the numbers in its tooltip
 - **Close to tray**: Closing the window hides it and keeps background refresh running; quit from the tray menu or Ctrl+Q
 - **Start hidden in tray**: Optional — launch straight into the tray instead of opening the window
 - **Automatic refresh**: Configurable background refresh interval (default: 10 minutes)

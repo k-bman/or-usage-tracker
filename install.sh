@@ -28,6 +28,10 @@ RUN_SCRIPT="$APP_DIR/run"
 DESKTOP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 DESKTOP_FILE_NAME="or-usage-tracker"
 DESKTOP_FILE="$DESKTOP_DIR/$DESKTOP_FILE_NAME.desktop"
+ICON_THEME_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor"
+ICON_DIR="$ICON_THEME_DIR/scalable/apps"
+ICON_FILE="$ICON_DIR/$DESKTOP_FILE_NAME.svg"
+ICON_SOURCE="$APP_DIR/ortracker/assets/icons/$DESKTOP_FILE_NAME.svg"
 
 MODE=""
 FORCED_MODE=""
@@ -297,7 +301,7 @@ cat > "$DESKTOP_FILE" << EOF
 Name=OR Usage Tracker
 Comment=Track your OpenRouter API usage and free request limits
 Exec=$EXEC_ENTRY
-Icon=application-internet
+Icon=$DESKTOP_FILE_NAME
 Terminal=false
 Type=Application
 Categories=Network;Utility;
@@ -313,6 +317,17 @@ if command -v update-desktop-database &>/dev/null; then
 fi
 
 echo "  Installed desktop entry to: $DESKTOP_FILE"
+
+# --- Install icon theme entry ---
+echo ""
+echo "Installing application icon..."
+mkdir -p "$ICON_DIR"
+cp "$ICON_SOURCE" "$ICON_FILE"
+chmod 0644 "$ICON_FILE"
+if command -v gtk-update-icon-cache &>/dev/null; then
+    gtk-update-icon-cache -f -t "$ICON_THEME_DIR" &>/dev/null || true
+fi
+echo "  Installed icon to: $ICON_FILE"
 
 # --- Install launcher on PATH ---
 echo ""

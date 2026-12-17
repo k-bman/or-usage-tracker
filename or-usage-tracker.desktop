@@ -5,7 +5,7 @@ Comment=Track your OpenRouter API usage and free request limits
 # entry with the project's absolute ./run path.
 # After running install.sh, see ~/.local/share/applications/or-usage-tracker.desktop
 Exec=./run
-Icon=application-internet
+Icon=or-usage-tracker
 Terminal=false
 Type=Application
 Categories=Network;Utility;

@@ -9,6 +9,7 @@ Provides a compact desktop window with:
 """
 
 from datetime import datetime
+from pathlib import Path
 from typing import Callable, Optional
 import sys
 
@@ -21,6 +22,7 @@ from PySide6.QtGui import (
     QKeySequence,
     QPainter,
     QPalette,
+    QPen,
     QPixmap,
 )
 from PySide6.QtWidgets import (
@@ -57,6 +59,9 @@ from .models import UsageSummary
 # "or-usage-tracker" instead of the interpreter name ("python3"). Hyprland
 # window rules can then target this app specifically.
 DESKTOP_FILE_NAME = "or-usage-tracker"
+APP_ICON_PATH = (
+    Path(__file__).resolve().parent / "assets" / "icons" / "or-usage-tracker.svg"
+)
 
 
 def _apply_desktop_file_name() -> None:
@@ -65,6 +70,91 @@ def _apply_desktop_file_name() -> None:
     Must be called before the QApplication instance is created.
     """
     QGuiApplication.setDesktopFileName(DESKTOP_FILE_NAME)
+
+
+def _quota_ring_pixmap(size: int, color: str, *, tile: bool = False) -> QPixmap:
+    """Render the quota-ring mark at ``size`` logical pixels.
+
+    The ring has a full secondary track with a 270-degree primary arc on top.
+    The tile variant is the full app icon; the plain variant is used for the
+    tray, where the host supplies the background and the status color should
+    stay legible at small sizes.
+    """
+    ratio = QGuiApplication.primaryScreen().devicePixelRatio() if QGuiApplication.instance() else 1.0
+    ratio = ratio if ratio and ratio > 0 else 1.0
+
+    pixmap = QPixmap(int(size * ratio), int(size * ratio))
+    pixmap.setDevicePixelRatio(ratio)
+    pixmap.fill(Qt.GlobalColor.transparent)
+
+    painter = QPainter(pixmap)
+    try:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+
+        if tile:
+            tile_margin = size * 0.0625
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#6D5DF6"))
+            painter.drawRoundedRect(
+                QRectF(
+                    tile_margin * ratio,
+                    tile_margin * ratio,
+                    (size - 2 * tile_margin) * ratio,
+                    (size - 2 * tile_margin) * ratio,
+                ),
+                size * 0.22 * ratio,
+                size * 0.22 * ratio,
+            )
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+
+        margin = size * (0.25 if tile else 0.16)
+        ring_rect = QRectF(
+            margin * ratio,
+            margin * ratio,
+            (size - 2 * margin) * ratio,
+            (size - 2 * margin) * ratio,
+        )
+        stroke = size * (0.07 if tile else 0.14)
+
+        track = QColor(color)
+        track.setAlphaF(0.38)
+        painter.setPen(
+            QPen(
+                track,
+                stroke * ratio,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.FlatCap,
+            )
+        )
+        painter.drawEllipse(ring_rect)
+
+        painter.setPen(
+            QPen(
+                QColor(color),
+                stroke * ratio,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+            )
+        )
+        # Start at 12 o'clock and sweep clockwise for 270 degrees.
+        painter.drawArc(ring_rect, 90 * 16, -270 * 16)
+    finally:
+        painter.end()
+
+    return pixmap
+
+
+def _app_icon() -> QIcon:
+    """Return the application icon, falling back to a painted mark."""
+    icon = QIcon(str(APP_ICON_PATH))
+    if not icon.isNull():
+        return icon
+
+    icon = QIcon()
+    for size in (16, 24, 32, 48, 64, 128, 256):
+        icon.addPixmap(_quota_ring_pixmap(size, "#FFFFFF", tile=True))
+    return icon
 
 
 # --- System tray ---
@@ -89,31 +179,12 @@ def _tray_color_for_level(level: Optional[str]) -> str:
 
 
 def _tray_pixmap(color: str, size: int = TRAY_ICON_SIZE) -> QPixmap:
-    """Render a filled circle in ``color`` for use as a tray icon.
+    """Render the quota ring in ``color`` for use as a tray icon.
 
     Rendered at the device pixel ratio and marked as such, so it stays sharp on
     HiDPI displays without the host having to scale a logical-size pixmap.
     """
-    ratio = QGuiApplication.primaryScreen().devicePixelRatio() if QGuiApplication.instance() else 1.0
-    ratio = ratio if ratio and ratio > 0 else 1.0
-
-    pixmap = QPixmap(int(size * ratio), int(size * ratio))
-    pixmap.setDevicePixelRatio(ratio)
-    pixmap.fill(Qt.GlobalColor.transparent)
-
-    painter = QPainter(pixmap)
-    try:
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(color))
-        margin = size * 0.15
-        painter.drawEllipse(
-            QRectF(margin * ratio, margin * ratio, (size - 2 * margin) * ratio, (size - 2 * margin) * ratio)
-        )
-    finally:
-        painter.end()
-
-    return pixmap
+    return _quota_ring_pixmap(size, color)
 
 
 def _tray_tooltip(
@@ -346,6 +417,7 @@ class MainWindow(QMainWindow):
         self._stale_warning = None
 
         self.setWindowTitle("OR Usage Tracker")
+        self.setWindowIcon(_app_icon())
         self.resize(420, 260)
         self.setMinimumSize(360, 260)
         self._full_min_height = 260
@@ -1304,6 +1376,7 @@ class QuotaApplication(QApplication):
 
     def __init__(self, argv=None):
         super().__init__(argv if argv is not None else [])
+        self.setWindowIcon(_app_icon())
         self._state: Optional[AppState] = None
         self._window: Optional[MainWindow] = None
         self._tray: Optional[TrayIcon] = None

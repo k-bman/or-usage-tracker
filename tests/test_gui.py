@@ -60,6 +60,15 @@ class TestMainWindowCreation:
     def test_window_title(self, main_window):
         assert main_window.windowTitle() == "OR Usage Tracker"
 
+    def test_window_has_custom_icon(self, main_window):
+        assert not main_window.windowIcon().isNull()
+
+    def test_custom_icon_asset_exists(self):
+        from ortracker.gui import APP_ICON_PATH
+
+        assert APP_ICON_PATH.is_file()
+        assert APP_ICON_PATH.suffix == ".svg"
+
     def test_window_size(self, main_window):
         assert main_window.width() == 420
         assert main_window.height() == 260
@@ -573,6 +582,12 @@ class TestDesktopFileName:
         assert DESKTOP_FILE_NAME == "or-usage-tracker"
         assert not DESKTOP_FILE_NAME.endswith(".desktop")
 
+    def test_desktop_entry_uses_custom_icon(self):
+        from pathlib import Path
+
+        desktop = Path(__file__).resolve().parent.parent / "or-usage-tracker.desktop"
+        assert "Icon=or-usage-tracker" in desktop.read_text()
+
 
 def _summary(used=250, limit=1000, spending=0.0):
     return UsageSummary(
@@ -588,13 +603,20 @@ def _summary(used=250, limit=1000, spending=0.0):
     )
 
 
-def _center_color(pixmap):
+def _ring_color(pixmap):
     image = pixmap.toImage()
-    return image.pixelColor(image.width() // 2, image.height() // 2)
+    ratio = pixmap.devicePixelRatio()
+    size = pixmap.width() / ratio
+    margin = size * 0.16
+    radius = (size - 2 * margin) / 2
+    return image.pixelColor(
+        round((size / 2 + radius) * ratio),
+        round((size / 2) * ratio),
+    )
 
 
 class TestTrayIconAppearance:
-    """The tray icon is a dot colored by quota state."""
+    """The tray icon is a quota ring colored by quota state."""
 
     def test_pixmap_has_requested_size(self, app):
         from ortracker.gui import _tray_pixmap, TRAY_ICON_SIZE
@@ -612,7 +634,7 @@ class TestTrayIconAppearance:
         from ortracker.gui import _tray_pixmap
 
         pixmap = _tray_pixmap(color)
-        center = _center_color(pixmap)
+        center = _ring_color(pixmap)
         expected = QColor(color)
         assert abs(center.red() - expected.red()) <= 2
         assert abs(center.green() - expected.green()) <= 2
@@ -628,7 +650,7 @@ class TestTrayIconAppearance:
         )
 
         colors = {
-            _center_color(_tray_pixmap(c)).name()
+            _ring_color(_tray_pixmap(c)).name()
             for c in (
                 TRAY_COLOR_NORMAL,
                 TRAY_COLOR_WARNING,

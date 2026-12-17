@@ -62,5 +62,8 @@ ortracker = "ortracker.gui:run"
 [tool.setuptools.packages.find]
 include = ["ortracker*"]
 
+[tool.setuptools.package-data]
+ortracker = ["assets/icons/*.svg"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

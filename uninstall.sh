@@ -16,6 +16,8 @@ VENV_PY="$VENV_DIR/bin/python"
 EGG_INFO_DIR="$SCRIPT_DIR/or_usage_tracker.egg-info"
 DESKTOP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 DESKTOP_FILE="$DESKTOP_DIR/or-usage-tracker.desktop"
+ICON_THEME_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor"
+ICON_FILE="$ICON_THEME_DIR/scalable/apps/or-usage-tracker.svg"
 BIN_DIR="$HOME/.local/bin"
 LAUNCHER="$BIN_DIR/ortracker"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/ortracker"
@@ -70,6 +72,19 @@ if [ -f "$DESKTOP_FILE" ] || [ -L "$DESKTOP_FILE" ]; then
     fi
 else
     echo "  Not found: $DESKTOP_FILE"
+fi
+
+# --- Application icon ---
+echo ""
+echo "Application icon..."
+if [ -f "$ICON_FILE" ]; then
+    rm -f "$ICON_FILE"
+    removed "$ICON_FILE"
+    if command -v gtk-update-icon-cache &>/dev/null; then
+        gtk-update-icon-cache -f -t "$ICON_THEME_DIR" &>/dev/null || true
+    fi
+else
+    echo "  Not found: $ICON_FILE"
 fi
 
 # --- Launcher ---
