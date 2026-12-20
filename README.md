@@ -42,7 +42,7 @@ virtualenv, the config and, when you confirm the prompt, the stored API key).
 
 - **Free-model quota tracking**: See how many of your daily free-model requests are used / remaining / limit — or turn it off if you only use paid models
 - **Daily usage summary**: Spending for the current period, resets at midnight UTC
-- **Quota icon**: A quota-ring app icon for the titlebar/task switcher, plus a tray icon colored by free quota state (green/amber/red) with the numbers in its tooltip
+- **Quota icon**: A quota-ring app icon for the titlebar/task switcher, plus a tray icon colored by free quota state (green/amber/red when free tracking is on) with the numbers in its tooltip
 - **Close to tray**: Closing the window hides it and keeps background refresh running; quit from the tray menu (or Ctrl+Q while the window is focused)
 - **Start hidden in tray**: Optional — launch straight into the tray instead of opening the window
 - **Automatic refresh**: Configurable background refresh interval (default: 10 minutes)
@@ -138,17 +138,18 @@ cd or-usage-tracker
 
 The installer picks a mode by probing the system Python (see
 [Two installation modes](#two-installation-modes)), verifies PySide6 / the
-Wayland plugin / your keyring backend, installs a desktop entry in
-`~/.local/share/applications/` plus the icon under
-`~/.local/share/icons/hicolor/`, and links `ortracker` into `~/.local/bin`. It
-does not install the test extras and does not run the test suite.
+Wayland plugin / your keyring backend, installs a desktop entry under
+`${XDG_DATA_HOME:-~/.local/share}/applications/` plus the icon under
+`${XDG_DATA_HOME:-~/.local/share}/icons/hicolor/`, and links `ortracker` into
+`~/.local/bin`. It does not install the test extras and does not run the test
+suite.
 
 Nothing is ever installed into your system Python, and
 `./uninstall.sh --purge` removes everything it added: the desktop entry, the
 installed icon, the `~/.local/bin` launcher, `./.venv` (if there is one), the
-editable-install metadata, `~/.config/ortracker`, and — if you confirm the
-prompt — the API key in your keyring. Without `--purge` it removes the desktop
-entry, icon and launcher, and leaves the rest in place.
+editable-install metadata, `${XDG_CONFIG_HOME:-~/.config}/ortracker`, and — if
+you confirm the prompt — the API key in your keyring. Without `--purge` it
+removes the desktop entry, icon and launcher, and leaves the rest in place.
 
 ### Two installation modes
 
@@ -269,10 +270,12 @@ Tray behavior:
 - Left-click (or double-click) the icon to show and focus the window.
 - The icon color mirrors the progress bar thresholds: green below 80%, amber
   at 80%+, red at 90%+, grey with no key configured or while loading, red on
-  error.
+  error. When **Track free model requests** is disabled, the icon stays green
+  instead of reflecting the quota.
 - The tooltip carries the numbers (e.g. `750 free requests remaining
   (250 / 1,000) — $1.23 today — $99.00 credits remaining`).
-  When **Track free model requests** is disabled, only spending (when non-zero) and credits are shown.
+  When **Track free model requests** is disabled, only spending (when non-zero),
+  BYOK spending (when non-zero), and credits (when reported) are shown.
 - Menu: **Show Dashboard**, **Refresh Now**, **Settings…**, **Quit**.
 
 ### Optional Hyprland integration
@@ -342,18 +345,18 @@ Pick whichever fits:
 
 | Command | When to use |
 |---------|-------------|
-| `ortracker` | Anywhere, after `./install.sh` (symlinked into `~/.local/bin`) |
+| `ortracker` | Linux, anywhere after `./install.sh` (symlinked into `~/.local/bin`) |
 | `.\.venv\Scripts\ortracker.exe` | Windows venv install (no console window) |
-| App menu | "OR Usage Tracker" from your desktop launcher |
-| `./run` | From the project directory, or "Run as a Program" in a file manager |
-| `./launch` | From the project directory; creates/reuses `./.venv` automatically if dependencies are missing |
-| `./.venv/bin/python run.py` | venv mode only, if you prefer to be explicit |
+| App menu | Linux, "OR Usage Tracker" from your desktop launcher |
+| `./run` | Linux, from the project directory, or "Run as a Program" in a file manager |
+| `./launch` | Linux, from the project directory; creates/reuses `./.venv` automatically if dependencies are missing |
+| `./.venv/bin/python run.py` | Linux venv mode only, if you prefer to be explicit |
 
 The `ortracker` command, app-menu entry and `./run` all go through `./run`,
 which prefers the project virtualenv when it can import PySide6 and otherwise
-uses the system interpreter. The Windows executable and the explicit
-`./.venv/bin/python run.py` command invoke `run.py` directly with that
-interpreter.
+uses the system interpreter. The Windows executable, `./launch`, and the
+explicit `./.venv/bin/python run.py` command invoke `run.py` directly with the
+selected interpreter.
 
 `run.py` is a plain launcher: it uses whichever interpreter invoked it and
 fails with an actionable message if that interpreter is missing `PySide6`,
@@ -369,7 +372,7 @@ interpreter is picked up automatically.
 2. Create a **Management API Key** (read-only is recommended)
    - Optionally set an expiration date on the key for security.
 3. Copy the key
-4. In the app, open **Settings** (gear icon or Ctrl+,)
+4. In the app, open **Settings** (settings button in the header or Ctrl+,)
 5. Paste the key into the "API Key" field
 6. Click **Save Key**, then **Test Connection** to verify
 
@@ -487,8 +490,10 @@ The application uses these OpenRouter endpoints:
 Free-model requests are identified by the `:free` suffix in model slugs (e.g., `openai/gpt-4o:free`), as documented in OpenRouter's [Free Variant guide](https://openrouter.ai/docs/guides/routing/model-variants/free).
 
 If `/keys` fails with a permission or authentication error (for example with a
-regular API key), the app falls back to `/key`. `/activity` failures are treated
-as empty activity, and `/credits` failures are ignored.
+regular API key), the app falls back to `/key`. Other `/activity` API errors are
+treated as empty activity, while network and rate-limit errors abort the refresh
+and surface the error (keeping last-known data when available). `/credits`
+failures are ignored.
 
 ## Running tests
 
@@ -560,7 +565,7 @@ Tests cover:
 - API client error handling (401, 403, 429, network errors)
 - PySide6 GUI rendering and state transitions (via pytest-qt)
 - System tray icon: color per quota level, rendered pixmap pixels, menu contents and callbacks, close-to-tray vs. close-to-quit, launch visibility rules
-- Launcher dependency-error handling (`run.py`)
+- Launcher error notification (`run.py`'s `_notify` helper)
 
 Tests use mocked API responses — no real OpenRouter account or key is needed.
 
@@ -572,9 +577,10 @@ Tests use mocked API responses — no real OpenRouter account or key is needed.
 ```
 
 `--purge` additionally removes `./.venv` (if there is one), the
-`or_usage_tracker.egg-info` metadata and `~/.config/ortracker`, and asks before
-deleting your stored API key from the system keyring. Either way the script
-prints a summary of what it removed and what it deliberately left alone.
+`or_usage_tracker.egg-info` metadata and
+`${XDG_CONFIG_HOME:-~/.config}/ortracker`, and asks before deleting your stored
+API key from the system keyring. Either way the script prints a summary of what
+it removed and what it deliberately left alone.
 
 In native mode nothing was pip-installed, so there is nothing to uninstall from
 your system Python; `--purge` prints example package removal commands for Arch,
@@ -617,6 +623,6 @@ python3 -c "import keyring; keyring.delete_password('ortracker', 'default')"
 | Nothing happens when double-clicking `run.py` | the shebang uses the system Python; use `./run` ("Run as a Program") or the app menu instead |
 | `'ortracker'` is not recognized on Windows | run `.\.venv\Scripts\ortracker.exe` directly, or use the optional PyInstaller build |
 | Windows taskbar shows the generic Python icon | launch the installed entry point / standalone build rather than a bare `python` process; the app sets its own AppUserModelID and `.ico` icon |
-| App opens as a black or blank window | try `QT_QPA_PLATFORM=xcb` |
+| App opens as a black or blank window | try `QT_QPA_PLATFORM=xcb ortracker` |
 | Keyring prompt on every launch | keyring is locked; log out and back in |
-| `keyring` backend is `fail` | install `gnome-keyring` and ensure `pam_gnome_keyring.so auto_start` is in `/etc/pam.d/*` |
+| `keyring` backend is `fail` | on GNOME/Hyprland-style desktops install `gnome-keyring` and ensure `pam_gnome_keyring.so auto_start` is in `/etc/pam.d/*`; on KDE Plasma use KWallet instead |
