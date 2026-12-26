@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Callable, Optional
 import sys
 
-from PySide6.QtCore import QObject, Qt, QRectF, QTimer, Signal, Slot
+from PySide6.QtCore import QObject, Qt, QRectF, QSettings, QTimer, Signal, Slot
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -43,14 +43,13 @@ from PySide6.QtWidgets import (
     QStackedWidget,
     QStyle,
     QSystemTrayIcon,
-    QToolTip,
     QVBoxLayout,
     QWidget,
 )
 
 from .app_state import AppState, AppStatus
-from .config import MAX_REFRESH_INTERVAL_MS
-from .credentials import has_api_key, store_api_key, clear_api_key, retrieve_api_key
+from .config import MAX_REFRESH_INTERVAL_MS, default_config_dir
+from .credentials import has_api_key, retrieve_api_key
 from .usage import format_currency, get_quota_warning_level
 from .models import UsageSummary
 
@@ -63,6 +62,7 @@ APP_ICON_PATH = (
     Path(__file__).resolve().parent / "assets" / "icons" / "or-usage-tracker.svg"
 )
 APP_ICON_ICO_PATH = APP_ICON_PATH.with_suffix(".ico")
+WINDOW_SETTINGS_FILE = "window.ini"
 
 
 def _apply_windows_app_user_model_id() -> None:
@@ -104,8 +104,7 @@ def _quota_ring_pixmap(size: int, color: str, *, tile: bool = False) -> QPixmap:
     tray, where the host supplies the background and the status color should
     stay legible at small sizes.
     """
-    ratio = QGuiApplication.primaryScreen().devicePixelRatio() if QGuiApplication.instance() else 1.0
-    ratio = ratio if ratio and ratio > 0 else 1.0
+    ratio = _device_pixel_ratio()
 
     pixmap = QPixmap(int(size * ratio), int(size * ratio))
     pixmap.setDevicePixelRatio(ratio)
@@ -169,8 +168,26 @@ def _quota_ring_pixmap(size: int, color: str, *, tile: bool = False) -> QPixmap:
     return pixmap
 
 
+_app_icon_cache: dict[str, QIcon] = {}
+
+
+def _device_pixel_ratio() -> float:
+    """Return the primary screen ratio, safely falling back to 1.0."""
+    if QGuiApplication.instance() is None:
+        return 1.0
+    screen = QGuiApplication.primaryScreen()
+    if screen is None:
+        return 1.0
+    ratio = screen.devicePixelRatio()
+    return ratio if ratio and ratio > 0 else 1.0
+
+
 def _app_icon() -> QIcon:
     """Return the application icon, falling back to a painted mark."""
+    cached = _app_icon_cache.get(sys.platform)
+    if cached is not None:
+        return cached
+
     if sys.platform == "win32":
         candidates = (APP_ICON_ICO_PATH, APP_ICON_PATH)
     else:
@@ -181,11 +198,13 @@ def _app_icon() -> QIcon:
             continue
         icon = QIcon(str(path))
         if not icon.isNull():
+            _app_icon_cache[sys.platform] = icon
             return icon
 
     icon = QIcon()
     for size in (16, 24, 32, 48, 64, 128, 256):
         icon.addPixmap(_quota_ring_pixmap(size, "#FFFFFF", tile=True))
+    _app_icon_cache[sys.platform] = icon
     return icon
 
 
@@ -210,19 +229,28 @@ def _tray_color_for_level(level: Optional[str]) -> str:
     return TRAY_COLOR_NORMAL
 
 
+_tray_pixmap_cache: dict[tuple[str, int, float], QPixmap] = {}
+
+
 def _tray_pixmap(color: str, size: int = TRAY_ICON_SIZE) -> QPixmap:
     """Render the quota ring in ``color`` for use as a tray icon.
 
     Rendered at the device pixel ratio and marked as such, so it stays sharp on
     HiDPI displays without the host having to scale a logical-size pixmap.
     """
-    return _quota_ring_pixmap(size, color)
+    key = (color, size, _device_pixel_ratio())
+    cached = _tray_pixmap_cache.get(key)
+    if cached is None:
+        cached = _quota_ring_pixmap(size, color)
+        _tray_pixmap_cache[key] = cached
+    return cached
 
 
 def _tray_tooltip(
     status: AppStatus,
     summary: Optional[UsageSummary],
     track_free: bool = True,
+    error_message: Optional[str] = None,
 ) -> str:
     """Build the tray tooltip for the current state."""
     title = "OR Usage Tracker"
@@ -231,6 +259,8 @@ def _tray_tooltip(
         return f"{title} — no API key configured"
 
     if status == AppStatus.ERROR:
+        if error_message:
+            return f"{title} — error: {error_message}"
         return f"{title} — error"
 
     if status == AppStatus.LOADING or summary is None:
@@ -269,22 +299,26 @@ def _tray_presentation(
     status: AppStatus,
     summary: Optional[UsageSummary],
     track_free: bool = True,
+    error_message: Optional[str] = None,
 ) -> tuple[str, str]:
     """Return ``(color, tooltip)`` for the tray icon."""
     if status == AppStatus.ERROR:
-        return TRAY_COLOR_CRITICAL, _tray_tooltip(status, summary, track_free)
+        return TRAY_COLOR_CRITICAL, _tray_tooltip(
+            status, summary, track_free, error_message)
     if status in (AppStatus.NO_CREDENTIALS, AppStatus.LOADING) or summary is None:
-        return TRAY_COLOR_IDLE, _tray_tooltip(status, summary, track_free)
+        return TRAY_COLOR_IDLE, _tray_tooltip(
+            status, summary, track_free, error_message)
 
     quota = summary.free_quota
     if track_free and quota is not None and quota.limit:
         level = get_quota_warning_level(quota.used, quota.limit)
         return (
             _tray_color_for_level(level),
-            _tray_tooltip(status, summary, track_free),
+            _tray_tooltip(status, summary, track_free, error_message),
         )
 
-    return TRAY_COLOR_NORMAL, _tray_tooltip(status, summary, track_free)
+    return TRAY_COLOR_NORMAL, _tray_tooltip(
+        status, summary, track_free, error_message)
 
 
 def _should_show_window_on_launch(tray_available: bool, start_hidden: bool) -> bool:
@@ -316,6 +350,8 @@ class TrayIcon(QSystemTrayIcon):
         self._on_refresh = on_refresh
         self._on_settings = on_settings
         self._on_quit = on_quit
+        self._status_icons: dict[tuple[str, float], QIcon] = {}
+        self._last_status: Optional[tuple[str, str, float]] = None
 
         menu = QMenu()
         show_action = menu.addAction("Show Dashboard")
@@ -356,8 +392,18 @@ class TrayIcon(QSystemTrayIcon):
 
     def set_status(self, color: str, tooltip: str) -> None:
         """Update the icon color and tooltip."""
-        self.setIcon(QIcon(_tray_pixmap(color)))
+        ratio = _device_pixel_ratio()
+        state_key = (color, tooltip, ratio)
+        if state_key == self._last_status:
+            return
+        icon_key = (color, ratio)
+        icon = self._status_icons.get(icon_key)
+        if icon is None:
+            icon = QIcon(_tray_pixmap(color))
+            self._status_icons[icon_key] = icon
+        self.setIcon(icon)
         self.setToolTip(tooltip)
+        self._last_status = state_key
 
     def _on_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason in (
@@ -388,13 +434,18 @@ def _build_dark_palette() -> QPalette:
 
 def _apply_tooltip_style(app: QApplication):
     """Apply stylesheet to prevent tooltip text clipping (e.g., 'g' in 'Settings')."""
+    marker = "/* ortracker-tooltip-style */"
+    current = app.styleSheet()
+    if marker in current:
+        return
     app.setStyleSheet(
-        app.styleSheet() + """
-        QToolTip {
+        current + f"""
+        {marker}
+        QToolTip {{
             padding: 4px 8px;
             border: 1px solid #555;
             border-radius: 3px;
-        }
+        }}
         """
     )
 
@@ -403,7 +454,7 @@ def _apply_dark_theme(enable: bool):
     """Apply or remove the dark color scheme via Qt's QApplication palette."""
     app = QApplication.instance()
     if app is None:
-        app = QApplication([])
+        return
     if enable:
         app.setPalette(_build_dark_palette())
     else:
@@ -434,23 +485,37 @@ def _get_dispatcher() -> MainThreadDispatcher:
     if _dispatcher is None:
         app = QApplication.instance()
         _dispatcher = MainThreadDispatcher()
-        app._dispatcher = _dispatcher
+        if app is not None:
+            app._dispatcher = _dispatcher
     return _dispatcher
 
 
 class MainWindow(QMainWindow):
     """Main application window."""
 
-    def __init__(self, app: QApplication, state: AppState):
+    def __init__(
+        self,
+        app: QApplication,
+        state: AppState,
+        settings: Optional[QSettings] = None,
+    ):
         super().__init__()
         self._app = app
         self._state = state
+        self._settings = settings
+        self._geometry_restored = False
         self._state.add_listener(self._on_state_changed)
         self._stale_warning = None
+        self._applied_progress_key = None
+        self._applied_dark_theme = None
 
         self.setWindowTitle("OR Usage Tracker")
         self.setWindowIcon(_app_icon())
         self.resize(420, 260)
+        if self._settings is not None:
+            saved_geometry = self._settings.value("window/geometry")
+            if saved_geometry is not None:
+                self._geometry_restored = bool(self.restoreGeometry(saved_geometry))
         self.setMinimumSize(360, 260)
         self._full_min_height = 260
         self._compact_space = 0
@@ -541,10 +606,17 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         """Hide to the system tray when one is available, else close normally."""
         if getattr(self._app, "hide_on_close", False):
+            self._save_geometry()
             event.ignore()
             self.hide()
         else:
+            self._save_geometry()
             super().closeEvent(event)
+
+    def _save_geometry(self):
+        if self._settings is not None:
+            self._settings.setValue("window/geometry", self.saveGeometry())
+            self._settings.sync()
 
     def _switch_to_view(self, name: str):
         view_map = {
@@ -856,6 +928,10 @@ class MainWindow(QMainWindow):
 
     def _set_progress_color(self, level: str, dark_theme: bool = False):
         """Set the progress bar color based on warning level."""
+        key = (level, dark_theme)
+        if key == self._applied_progress_key:
+            return
+        self._applied_progress_key = key
         if level == "critical":
             color = "#e02a2a"
         elif level == "warning":
@@ -881,8 +957,14 @@ class MainWindow(QMainWindow):
             update_tray()
 
         if status == AppStatus.LOADING:
-            self._clear_stale_indicator()
-            self._switch_to_view("loading")
+            if summary is not None:
+                self._show_usage(summary)
+                self._show_stale_indicator(
+                    self._state.status_message or "Refreshing...")
+                self._switch_to_view("content")
+            else:
+                self._clear_stale_indicator()
+                self._switch_to_view("loading")
         elif status == AppStatus.READY:
             self._clear_stale_indicator()
             if summary is not None:
@@ -902,7 +984,6 @@ class MainWindow(QMainWindow):
     def _show_usage(self, summary: UsageSummary):
         """Update all content widgets with the latest usage data."""
         self._sync_tracking_layout()
-        track_free = self._track_free_applied
 
         q = summary.free_quota
 
@@ -931,23 +1012,32 @@ class MainWindow(QMainWindow):
 
         # Update label colors based on theme
         # Light theme: gray (#555555); Dark theme: follow palette (white)
-        if not dark:
-            self._quota_title.setStyleSheet("font-weight: bold; color: #555555;")
-            self._quota_remaining_label.setStyleSheet("font-weight: bold; font-size: 1.1em; color: #555555;")
-            self._quota_used_label.setStyleSheet("color: #555555;")
-            self._stat_spending_label.setStyleSheet("color: #555555;")
-            self._stat_credits_label.setStyleSheet("color: #555555;")
-            self._last_updated_label.setStyleSheet("color: #555555;")
-        else:
-            self._quota_title.setStyleSheet("font-weight: bold;")
-            self._quota_remaining_label.setStyleSheet("font-weight: bold; font-size: 1.1em;")
-            self._quota_used_label.setStyleSheet("")
-            self._stat_spending_label.setStyleSheet("")
-            self._stat_credits_label.setStyleSheet("")
-            self._last_updated_label.setStyleSheet("")
+        if dark != self._applied_dark_theme:
+            self._applied_dark_theme = dark
+            if not dark:
+                self._quota_title.setStyleSheet("font-weight: bold; color: #555555;")
+                self._quota_remaining_label.setStyleSheet("font-weight: bold; font-size: 1.1em; color: #555555;")
+                self._quota_used_label.setStyleSheet("color: #555555;")
+                self._stat_spending_label.setStyleSheet("color: #555555;")
+                self._stat_credits_label.setStyleSheet("color: #555555;")
+                self._last_updated_label.setStyleSheet("color: #555555;")
+            else:
+                self._quota_title.setStyleSheet("font-weight: bold;")
+                self._quota_remaining_label.setStyleSheet("font-weight: bold; font-size: 1.1em;")
+                self._quota_used_label.setStyleSheet("")
+                self._stat_spending_label.setStyleSheet("")
+                self._stat_credits_label.setStyleSheet("")
+                self._last_updated_label.setStyleSheet("")
 
         u = summary.daily_usage
         self._stat_spending_label.setText(f"Spending Today: {format_currency(u.spending)}")
+        if u.total_tokens:
+            self._stat_spending_label.setToolTip(
+                f"{u.total_tokens:,} tokens today "
+                f"({u.reasoning_tokens:,} reasoning, {u.cached_tokens:,} cached)"
+            )
+        else:
+            self._stat_spending_label.setToolTip("")
 
         credits_remaining = _credits_remaining(summary)
         if credits_remaining is None:
@@ -1146,9 +1236,16 @@ class SettingsDialog(QDialog):
         self._interval_spin = QSpinBox()
         self._interval_spin.setRange(1, max_minutes)
         self._interval_spin.setSingleStep(1)
-        configured_minutes = int(round(self._config.refresh_interval_ms / 60000))
-        self._interval_spin.setValue(
-            max(1, min(max_minutes, configured_minutes)))
+        self._initial_refresh_interval_ms = self._config.refresh_interval_ms
+        configured_minutes = int(
+            round(self._initial_refresh_interval_ms / 60000))
+        self._initial_interval_minutes = max(
+            1, min(max_minutes, configured_minutes))
+        self._interval_spin.setValue(self._initial_interval_minutes)
+        if self._initial_refresh_interval_ms % 60000:
+            self._interval_spin.setToolTip(
+                f"Currently {self._initial_refresh_interval_ms / 1000:g} "
+                "seconds; change this value only if you want whole minutes.")
         self._interval_spin.setMaximumWidth(60)
         row.addWidget(self._interval_spin)
 
@@ -1278,25 +1375,23 @@ class SettingsDialog(QDialog):
             self._key_status_label.setText("Please enter an API key.")
             self._key_status_label.setStyleSheet("color: red;")
             return
-        try:
-            store_api_key(key)
+        if self._state.save_api_key(key):
             self._key_entry.clear()
             self._update_key_status()
-            self._state.refresh()
-        except Exception as e:
-            self._key_status_label.setText(f"Failed: {e}")
+        else:
+            self._key_status_label.setText(
+                self._state.status_message or "Failed to save API key")
             self._key_status_label.setStyleSheet("color: red;")
 
     def _on_clear_key(self, *args):
-        clear_api_key()
         self._key_entry.clear()
-        self._update_key_status()
         self._state.remove_api_key()
+        self._update_key_status()
 
     def _on_test_connection(self, *args):
         from .api_client import (
             OpenRouterClient, OpenRouterError, AuthenticationError,
-            PermissionError, NetworkError,
+            PermissionError,
         )
         import threading
 
@@ -1322,7 +1417,10 @@ class SettingsDialog(QDialog):
             try:
                 client = OpenRouterClient(
                     api_key, self._state.config.api_base_url)
-                client.get_current_key()
+                try:
+                    client.get_current_key()
+                finally:
+                    client.close()
                 result = (True, "")
             except (AuthenticationError, PermissionError) as e:
                 msg = str(e)
@@ -1371,32 +1469,38 @@ class SettingsDialog(QDialog):
             self._key_status_label.setStyleSheet("color: red;")
 
     def _on_apply(self, *args):
-        interval_min = self._interval_spin.value()
-        interval_ms = int(interval_min * 60000)
+        key = self._key_entry.text().strip()
+        if key:
+            if not self._state.save_api_key(key):
+                self._key_status_label.setText(
+                    self._state.status_message or "Failed to save API key")
+                self._key_status_label.setStyleSheet("color: red;")
+                return
+            self._key_entry.clear()
+
+        if self._interval_spin.value() == self._initial_interval_minutes:
+            interval_ms = self._initial_refresh_interval_ms
+        else:
+            interval_ms = int(self._interval_spin.value() * 60000)
 
         self._config.refresh_interval_ms = interval_ms
         self._config.dark_theme = self._dark_switch.isChecked()
         self._config.use_24h_clock = self._clock_switch.isChecked()
         self._config.start_hidden = self._start_hidden_switch.isChecked()
         self._config.track_free_requests = self._track_free_switch.isChecked()
-        self._config.save()
         _apply_dark_theme(self._config.dark_theme)
         self._main_window._on_time_format_changed()
         update_tray = getattr(self._main_window._app, "_update_tray", None)
         if callable(update_tray):
             update_tray()
 
-        key = self._key_entry.text().strip()
-        if key:
-            try:
-                store_api_key(key)
-                self._key_entry.clear()
-                self._update_key_status()
-            except Exception as e:
-                self._key_status_label.setText(f"Failed to save key: {e}")
-                self._key_status_label.setStyleSheet("color: red;")
-
-        self._state.update_config_and_restart()
+        try:
+            self._state.update_config_and_restart(refresh_now=False)
+        except Exception as e:
+            self._key_status_label.setText(f"Failed to save settings: {e}")
+            self._key_status_label.setStyleSheet("color: red;")
+            return
+        self._update_key_status()
         self.accept()
 
     def _on_cancel(self, *args):
@@ -1406,7 +1510,12 @@ class SettingsDialog(QDialog):
 class QuotaApplication(QApplication):
     """Main Qt6 application."""
 
-    def __init__(self, argv=None):
+    def __init__(
+        self,
+        argv=None,
+        settings: Optional[QSettings] = None,
+        settings_path: Optional[Path] = None,
+    ):
         super().__init__(argv if argv is not None else [])
         self.setWindowIcon(_app_icon())
         self._state: Optional[AppState] = None
@@ -1414,8 +1523,21 @@ class QuotaApplication(QApplication):
         self._tray: Optional[TrayIcon] = None
         self._tray_watch: Optional[QTimer] = None
         self.hide_on_close = False
+        self._window_shown_once = False
+        self._settings = settings
+        self._settings_path = Path(settings_path) if settings_path else None
         self._dispatcher: MainThreadDispatcher = _get_dispatcher()
         self.aboutToQuit.connect(self.shutdown)
+
+    def _get_settings(self) -> QSettings:
+        """Lazily open window geometry storage inside the app config dir."""
+        if self._settings is None:
+            path = self._settings_path or (
+                default_config_dir() / WINDOW_SETTINGS_FILE)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self._settings = QSettings(
+                str(path), QSettings.Format.IniFormat)
+        return self._settings
 
     def _dispatch_to_main(self, callback: Callable):
         """Schedule a callable on the main thread."""
@@ -1429,7 +1551,8 @@ class QuotaApplication(QApplication):
         _apply_tooltip_style(self)
         self._create_tray()
         if self._window is None:
-            self._window = MainWindow(self, self._state)
+            self._window = MainWindow(
+                self, self._state, settings=self._get_settings())
 
         show_window = _should_show_window_on_launch(
             tray_available=self._tray is not None,
@@ -1495,6 +1618,7 @@ class QuotaApplication(QApplication):
             self._state.status,
             self._state.summary,
             self._state.config.track_free_requests,
+            self._state.status_message,
         )
         self._tray.set_status(color, tooltip)
 
@@ -1502,8 +1626,11 @@ class QuotaApplication(QApplication):
         """Show and focus the main window."""
         if self._window is None:
             return
+        first_show = not self._window_shown_once
+        self._window_shown_once = True
         self._window.show()
-        QTimer.singleShot(50, self._center_main_window)
+        if first_show and not getattr(self._window, "_geometry_restored", False):
+            QTimer.singleShot(50, self._center_main_window)
         self._window.raise_()
         self._window.activateWindow()
 
@@ -1515,7 +1642,12 @@ class QuotaApplication(QApplication):
     def _center_main_window(self):
         if not self._window:
             return
-        screen = QApplication.primaryScreen()
+        screen = self._window.screen()
+        if screen is None:
+            screen = QApplication.screenAt(
+                self._window.frameGeometry().center())
+        if screen is None:
+            screen = QApplication.primaryScreen()
         if screen:
             avail = screen.availableGeometry()
             center = avail.center()
@@ -1525,13 +1657,14 @@ class QuotaApplication(QApplication):
             )
 
     def shutdown(self):
+        if self._window is not None:
+            self._window._save_geometry()
         if self._state:
             self._state.shutdown()
 
 
 def run():
     """Application entry point."""
-    import sys
     _apply_desktop_file_name()
     app = QuotaApplication(sys.argv or [])
     app.activate()

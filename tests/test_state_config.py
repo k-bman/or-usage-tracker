@@ -6,7 +6,6 @@ generation check, and the per-key validation applied when loading config.
 
 import json
 import os
-import sys
 import tempfile
 import threading
 import unittest
@@ -65,6 +64,46 @@ class TestRefreshGuard(unittest.TestCase):
                     threading.Event().wait(0.01)
                 self.assertFalse(state._refreshing)
 
+    def test_save_key_during_in_flight_refresh_starts_new_cycle(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state = make_state(tmpdir)
+            started = threading.Event()
+            release = threading.Event()
+            calls = []
+
+            def slow_fetch(_self, generation):
+                key = _self._refresh_keys.get(generation)
+                calls.append((generation, key))
+                if len(calls) == 1:
+                    started.set()
+                    release.wait(2)
+
+            with patch.object(AppState, "_fetch_usage", slow_fetch), \
+                    patch("ortracker.app_state.store_api_key") as store:
+                state.save_api_key("old-key")
+                self.assertTrue(started.wait(2))
+                state.save_api_key("new-key")
+                for _ in range(200):
+                    if len(calls) == 2:
+                        break
+                    threading.Event().wait(0.01)
+                release.set()
+
+            self.assertEqual(store.call_args_list[0].args, ("old-key",))
+            self.assertEqual(store.call_args_list[1].args, ("new-key",))
+            self.assertEqual(len(calls), 2)
+            self.assertGreater(calls[1][0], calls[0][0])
+            self.assertEqual(calls[1][1], "new-key")
+
+    def test_save_key_failure_reports_error(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state = make_state(tmpdir)
+            with patch("ortracker.app_state.store_api_key",
+                       side_effect=RuntimeError("locked")):
+                self.assertFalse(state.save_api_key("secret"))
+            self.assertEqual(state.status.name, "ERROR")
+            self.assertIn("locked", state.status_message)
+
 
 class TestTimerGeneration(unittest.TestCase):
     """Restarting auto-refresh must not leave duplicate timer chains."""
@@ -95,6 +134,30 @@ class TestTimerGeneration(unittest.TestCase):
                 self.assertNotEqual(state._refresh_timer, second_timer)
 
             state._stop_auto_refresh()
+
+    def test_stop_during_tick_prevents_resurrection(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state = make_state(tmpdir)
+
+            def stop_inside_tick():
+                state._stop_auto_refresh()
+
+            with patch.object(state, "refresh", side_effect=stop_inside_tick), \
+                    patch.object(state, "_schedule_timer",
+                                 wraps=state._schedule_timer) as schedule:
+                chain = state._timer_generation
+                state._on_timer_tick(chain)
+
+                schedule.assert_called_once_with(chain)
+                self.assertIsNone(state._refresh_timer)
+
+    def test_schedule_refuses_stale_generation(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state = make_state(tmpdir)
+            stale = state._timer_generation
+            state._stop_auto_refresh()
+            self.assertFalse(state._schedule_timer(stale))
+            self.assertIsNone(state._refresh_timer)
 
 
 class TestConfigValidation(unittest.TestCase):
@@ -217,6 +280,49 @@ class TestConfigValidation(unittest.TestCase):
         cfg = Config(path=path).load()
         self.assertEqual(cfg.refresh_interval_ms, 600000)
 
+    def test_setters_apply_same_validators_as_load(self):
+        tmpdir = tempfile.mkdtemp()
+        path = Path(tmpdir) / "config.json"
+        cfg = Config(path=path)
+
+        cfg.refresh_interval_ms = -1
+        self.assertEqual(cfg.refresh_interval_ms, 1000)
+        cfg.refresh_interval_ms = 10 ** 12
+        self.assertEqual(cfg.refresh_interval_ms, 24 * 60 * 60 * 1000)
+
+        cfg.free_model_daily_limit = 42
+        cfg.free_model_daily_limit = "not-a-number"
+        self.assertEqual(cfg.free_model_daily_limit, 42)
+        cfg.free_model_daily_limit = -5
+        self.assertEqual(cfg.free_model_daily_limit, 0)
+
+        cfg.api_base_url = "https://openrouter.ai/api/v1"
+        cfg.api_base_url = "http://openrouter.ai/api/v1"
+        self.assertEqual(cfg.api_base_url, "https://openrouter.ai/api/v1")
+        cfg.api_base_url = "https://evil.example/api/v1"
+        self.assertEqual(cfg.api_base_url, "https://openrouter.ai/api/v1")
+
+        cfg.dark_theme = False
+        cfg.dark_theme = "yes"
+        self.assertIs(cfg.dark_theme, False)
+
+        cfg.save()
+        loaded = Config(path=path).load()
+        self.assertEqual(loaded.refresh_interval_ms, 24 * 60 * 60 * 1000)
+        self.assertEqual(loaded.free_model_daily_limit, 0)
+        self.assertEqual(
+            loaded.api_base_url, "https://openrouter.ai/api/v1")
+        self.assertIs(loaded.dark_theme, False)
+
+    def test_invalid_url_on_disk_falls_back(self):
+        for url in (
+            "http://openrouter.ai/api/v1",
+            "https://openrouter.ai:bad/api/v1",
+            "https://openrouter.ai/%2e%2e/admin",
+        ):
+            cfg = self._write({"api_base_url": url})
+            self.assertEqual(cfg.api_base_url, "https://openrouter.ai/api/v1")
+
 
 class TestErrorRedaction(unittest.TestCase):
     """A server that echoes the key must not put it in user-visible text."""
@@ -273,6 +379,78 @@ class TestErrorRedaction(unittest.TestCase):
             with patch("ortracker.app_state.retrieve_api_key", side_effect=RuntimeError):
                 self.assertEqual(state._redact("boom"), "boom")
 
+    def test_handlers_use_captured_key_without_reading_keyring(self):
+        from ortracker.api_client import AuthenticationError, NetworkError
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state = self._state(tmpdir)
+            with patch("ortracker.app_state.retrieve_api_key",
+                       side_effect=AssertionError("keyring must not be read")):
+                state._handle_auth_error(
+                    AuthenticationError(f"bad {self.SECRET}"), self.SECRET)
+                self.assertNotIn(self.SECRET, state.status_message)
+                state._handle_network_error(
+                    NetworkError(f"failed {self.SECRET}"), self.SECRET)
+                self.assertNotIn(self.SECRET, state.status_message)
+
+    def test_fetch_redacts_captured_key_without_rereading(self):
+        from ortracker.api_client import OpenRouterError
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state = self._state(tmpdir)
+            calls = []
+            secret = self.SECRET
+
+            class FailingClient:
+                def __init__(self, api_key, base_url):
+                    pass
+
+                def list_keys(self):
+                    raise OpenRouterError(
+                        f"server reflected {secret}")
+
+                def get_activity(self, date):
+                    return {"data": []}
+
+                def get_credits(self):
+                    return {}
+
+                def close(self):
+                    pass
+
+            def retrieve_once():
+                calls.append(1)
+                if len(calls) > 1:
+                    raise AssertionError("keyring read more than once")
+                return self.SECRET
+
+            with patch("ortracker.app_state.retrieve_api_key",
+                       side_effect=retrieve_once), \
+                    patch("ortracker.app_state.OpenRouterClient", FailingClient):
+                state._refresh_generation += 1
+                state._fetch_usage(state._refresh_generation)
+
+            self.assertEqual(len(calls), 1)
+            self.assertNotIn(self.SECRET, state.status_message)
+            self.assertIn("[REDACTED]", state.status_message)
+
+
+class TestCredentialStorage(unittest.TestCase):
+    def test_whitespace_only_secret_is_not_a_key(self):
+        from ortracker import credentials
+        with patch.object(credentials.keyring, "get_password", return_value="  \t "):
+            self.assertIsNone(credentials.retrieve_api_key())
+            self.assertFalse(credentials.has_api_key())
+
+    def test_valid_secret_is_trimmed(self):
+        from ortracker import credentials
+        with patch.object(credentials.keyring, "get_password", return_value=" key \n"):
+            self.assertEqual(credentials.retrieve_api_key(), "key")
+            self.assertTrue(credentials.has_api_key())
+
+    def test_has_api_key_rejects_empty_retrieval(self):
+        from ortracker import credentials
+        with patch.object(credentials, "retrieve_api_key", return_value=""):
+            self.assertFalse(credentials.has_api_key())
+
 
 class TestStateErrorsAndRaces(unittest.TestCase):
     """Network error ordering, refresh invalidation, and honest messages."""
@@ -311,12 +489,6 @@ class TestStateErrorsAndRaces(unittest.TestCase):
             state = make_state(tmpdir)
             state._refresh_generation += 1
             generation = state._refresh_generation
-            from ortracker.models import UsageSummary, FreeModelQuota, DailyUsage
-            summary = UsageSummary(
-                date="2025-01-15",
-                free_quota=FreeModelQuota(limit=10, used=1, remaining=9),
-                daily_usage=DailyUsage("2025-01-15", 1, 1),
-            )
             with patch("ortracker.app_state.clear_api_key"):
                 state.remove_api_key()
             # A stale worker result for the old generation must be dropped.
@@ -334,6 +506,275 @@ class TestStateErrorsAndRaces(unittest.TestCase):
                 RateLimitError("slow down", RateLimitInfo(retry_after=12)))
             self.assertIn("12", state.status_message)
             self.assertIn("next refresh", state.status_message)
+
+    def test_rate_limit_from_list_keys_is_handled(self):
+        from ortracker.api_client import RateLimitError
+        from ortracker.models import RateLimitInfo
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state = make_state(tmpdir)
+
+            class FakeClient:
+                def __init__(self, api_key, base_url):
+                    pass
+
+                def list_keys(self):
+                    raise RateLimitError(
+                        "slow down", RateLimitInfo(retry_after=17))
+
+                def get_activity(self, date):
+                    return {"data": []}
+
+                def get_credits(self):
+                    return {}
+
+                def close(self):
+                    pass
+
+            with patch("ortracker.app_state.retrieve_api_key", return_value="secret"), \
+                    patch("ortracker.app_state.OpenRouterClient", FakeClient):
+                state._refresh_generation += 1
+                state._fetch_usage(state._refresh_generation)
+
+            self.assertEqual(state.status.name, "ERROR")
+            self.assertIn("17", state.status_message)
+            self.assertIn("next refresh", state.status_message)
+
+    def test_queued_rate_limit_callback_keeps_exception(self):
+        from ortracker.api_client import RateLimitError
+        from ortracker.models import RateLimitInfo
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            callbacks = []
+            state = AppState(
+                Config(path=Path(tmpdir) / "config.json"),
+                dispatch=callbacks.append,
+            )
+
+            class FakeClient:
+                def __init__(self, api_key, base_url):
+                    pass
+
+                def list_keys(self):
+                    raise RateLimitError(
+                        "slow down", RateLimitInfo(retry_after=4))
+
+                def get_activity(self, date):
+                    return {"data": []}
+
+                def get_credits(self):
+                    return {}
+
+                def close(self):
+                    pass
+
+            with patch("ortracker.app_state.retrieve_api_key", return_value="secret"), \
+                    patch("ortracker.app_state.OpenRouterClient", FakeClient):
+                state._refresh_generation += 1
+                state._fetch_usage(state._refresh_generation)
+
+            self.assertTrue(callbacks)
+            for callback in callbacks:
+                callback()
+            self.assertIn("4", state.status_message)
+
+    def test_rate_limit_from_key_fallback_is_handled(self):
+        from ortracker.api_client import PermissionError, RateLimitError
+        from ortracker.models import RateLimitInfo
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state = make_state(tmpdir)
+
+            class FakeClient:
+                def __init__(self, api_key, base_url):
+                    pass
+
+                def list_keys(self):
+                    raise PermissionError("management key required", 403)
+
+                def get_current_key(self):
+                    raise RateLimitError(
+                        "slow down", RateLimitInfo(retry_after=9))
+
+                def get_activity(self, date):
+                    return {"data": []}
+
+                def get_credits(self):
+                    return {}
+
+                def close(self):
+                    pass
+
+            with patch("ortracker.app_state.retrieve_api_key", return_value="secret"), \
+                    patch("ortracker.app_state.OpenRouterClient", FakeClient):
+                state._refresh_generation += 1
+                state._fetch_usage(state._refresh_generation)
+
+            self.assertEqual(state.status.name, "ERROR")
+            self.assertIn("9", state.status_message)
+
+    def test_independent_endpoints_are_fetched_in_parallel(self):
+        import threading
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state = make_state(tmpdir)
+            keys_started = threading.Event()
+            activity_started = threading.Event()
+            instances = []
+            parallel = {}
+
+            class ParallelClient:
+                def __init__(self, api_key, base_url):
+                    self.closed = False
+                    instances.append(self)
+
+                def list_keys(self):
+                    keys_started.set()
+                    parallel["keys"] = activity_started.wait(1)
+                    return {"data": []}
+
+                def get_activity(self, date):
+                    activity_started.set()
+                    parallel["activity"] = keys_started.wait(1)
+                    return {"data": []}
+
+                def get_credits(self):
+                    return {}
+
+                def close(self):
+                    self.closed = True
+
+            with patch("ortracker.app_state.retrieve_api_key", return_value="secret"), \
+                    patch("ortracker.app_state.OpenRouterClient", ParallelClient):
+                state._refresh_generation += 1
+                state._fetch_usage(state._refresh_generation)
+
+            self.assertEqual(state.status.name, "READY")
+            self.assertTrue(parallel["keys"])
+            self.assertTrue(parallel["activity"])
+            self.assertGreaterEqual(len(instances), 2)
+            self.assertTrue(all(client.closed for client in instances))
+
+    def test_clients_are_per_request_and_close_after_inflight_completion(self):
+        import threading
+        from ortracker.api_client import RateLimitError
+        from ortracker.app_state import AppStatus
+        from ortracker.models import RateLimitInfo
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state = make_state(tmpdir)
+            activity_started = threading.Event()
+            release_activity = threading.Event()
+            activity_closed = threading.Event()
+            lock = threading.Lock()
+            instances = []
+            violations = []
+
+            class SlowClient:
+                def __init__(self, api_key, base_url):
+                    self.closed = False
+                    self.active = 0
+                    self.closed_while_active = False
+                    self.methods = []
+                    with lock:
+                        instances.append(self)
+
+                def _begin(self, name):
+                    with lock:
+                        self.active += 1
+                        self.methods.append(name)
+                        if len(self.methods) > 1:
+                            violations.append("client reused across calls")
+
+                def _end(self):
+                    with lock:
+                        self.active -= 1
+
+                def list_keys(self):
+                    self._begin("list_keys")
+                    try:
+                        if not activity_started.wait(2):
+                            violations.append("activity never started")
+                        raise RateLimitError(
+                            "slow down", RateLimitInfo(retry_after=13))
+                    finally:
+                        self._end()
+
+                def get_activity(self, date):
+                    self._begin("get_activity")
+                    activity_started.set()
+                    try:
+                        if not release_activity.wait(2):
+                            violations.append("activity was never released")
+                        raise RuntimeError("in-flight request failed after supersede")
+                    finally:
+                        self._end()
+
+                def get_credits(self):
+                    self._begin("get_credits")
+                    try:
+                        return {}
+                    finally:
+                        self._end()
+
+                def close(self):
+                    with lock:
+                        if self.active:
+                            self.closed_while_active = True
+                            violations.append("client closed during active request")
+                        self.closed = True
+                        if "get_activity" in self.methods:
+                            activity_closed.set()
+
+            with patch("ortracker.app_state.retrieve_api_key", return_value="secret"), \
+                    patch("ortracker.app_state.OpenRouterClient", SlowClient):
+                state._refresh_generation += 1
+                generation = state._refresh_generation
+                state._fetch_usage(generation)
+
+                self.assertTrue(activity_started.is_set())
+                activity_clients = [
+                    client for client in instances
+                    if "get_activity" in client.methods
+                ]
+                self.assertEqual(len(activity_clients), 1)
+                self.assertFalse(activity_clients[0].closed)
+                self.assertFalse(activity_clients[0].closed_while_active)
+                self.assertEqual(state.status, AppStatus.ERROR)
+                self.assertIn("13", state.status_message)
+
+                state._invalidate_refreshes()
+                state._set_status(AppStatus.LOADING, "new generation")
+                release_activity.set()
+                self.assertTrue(activity_closed.wait(2))
+
+            self.assertEqual(violations, [])
+            self.assertTrue(all(len(client.methods) <= 1 for client in instances))
+            self.assertTrue(
+                all(not client.closed_while_active for client in instances))
+            self.assertEqual(state.status, AppStatus.LOADING)
+            self.assertEqual(state.status_message, "new generation")
+
+    def test_config_restart_can_skip_immediate_refresh(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state = make_state(tmpdir)
+            state._config._path = Path(tmpdir) / "config.json"
+            state._config.dark_theme = False
+            with patch.object(state, "refresh") as refresh:
+                state.update_config_and_restart(refresh_now=False)
+            refresh.assert_not_called()
+            self.assertTrue(state._config._path.exists())
+            self.assertIsNotNone(state._refresh_timer)
+            state._stop_auto_refresh()
+
+    def test_superseded_fetch_stops_before_network(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state = make_state(tmpdir)
+            old_generation = state._refresh_generation
+            state._invalidate_refreshes()
+            with patch("ortracker.app_state.retrieve_api_key", return_value="secret"), \
+                    patch("ortracker.app_state.OpenRouterClient") as client_cls:
+                state._fetch_usage(old_generation)
+            client_cls.assert_not_called()
 
 
 class TestConfigSavePermissions(unittest.TestCase):

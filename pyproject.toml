@@ -55,8 +55,9 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
-    "pytest",
-    "pytest-qt",
+    "pytest>=8.0,<10.0",
+    "pytest-qt>=4.4,<5.0",
+    "ruff>=0.6,<1.0",
 ]
 
 [project.gui-scripts]
@@ -72,3 +73,10 @@ ortracker = ["assets/icons/*.svg", "assets/icons/*.ico"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]

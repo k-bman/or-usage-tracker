@@ -36,9 +36,10 @@ def retrieve_api_key() -> Optional[str]:
     """
     try:
         password = keyring.get_password(SERVICE_NAME, KEYRING_ACCOUNT)
-        if password:
-            return password.strip()
-        return None
+        if not isinstance(password, str):
+            return None
+        password = password.strip()
+        return password or None
     except Exception:
         return None
 
@@ -55,4 +56,4 @@ def clear_api_key() -> None:
 
 def has_api_key() -> bool:
     """Check whether an API key is stored."""
-    return retrieve_api_key() is not None
+    return bool(retrieve_api_key())

@@ -32,4 +32,4 @@ repos:
         description: Run shellcheck over the shell scripts
         entry: shellcheck
         language: system
-        files: \.(sh|bash)$|^run$
+        files: \.(sh|bash)$|^(run|launch)$

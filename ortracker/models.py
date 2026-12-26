@@ -1,6 +1,6 @@
 """Data models for OpenRouter usage data."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional
 
@@ -15,9 +15,12 @@ class FreeModelQuota:
 
     @property
     def percentage(self) -> float:
-        if self.limit == 0:
+        if self.limit <= 0 or self.used <= 0:
             return 0.0
-        return (self.used / self.limit) * 100.0
+        try:
+            return (self.used / self.limit) * 100.0
+        except (OverflowError, ZeroDivisionError):
+            return 100.0 if self.used >= self.limit else 0.0
 
 
 @dataclass

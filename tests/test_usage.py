@@ -6,7 +6,6 @@ from datetime import datetime, timezone, timedelta
 from ortracker.usage import (
     is_free_model,
     utc_date_string,
-    local_now_iso,
     parse_keys_response,
     parse_activity_response,
     aggregate_daily_usage,
@@ -16,12 +15,7 @@ from ortracker.usage import (
     format_currency,
     parse_rate_limit_headers,
 )
-from ortracker.models import (
-    ApiKeyInfo,
-    DailyUsage,
-    FreeModelQuota,
-    UsageSummary,
-)
+from ortracker.models import FreeModelQuota
 
 
 class TestIsFreeModel(unittest.TestCase):
@@ -618,6 +612,30 @@ class TestBuildUsageSummary(unittest.TestCase):
         self.assertEqual(summary.daily_usage.total_requests, 347)
         self.assertAlmostEqual(summary.daily_usage.spending, 0.50)
 
+    def test_no_activity_limit_zero_keeps_quota_consistent(self):
+        """A zero API limit must not leave quota used at 0 while daily free > 0."""
+        keys = parse_keys_response({
+            "data": [{
+                "hash": "abc123",
+                "is_management_key": False,
+                "free_model_daily_requests": {
+                    "limit": 0, "remaining": 0, "used": 50},
+                "usage_daily": 0.25,
+            }]
+        })
+        summary = build_usage_summary(
+            keys=keys,
+            activity_items=[],
+            configured_free_limit=1000,
+            date_str="2025-01-15",
+        )
+        self.assertEqual(summary.free_quota.limit, 1000)
+        self.assertEqual(summary.free_quota.used, 50)
+        self.assertEqual(summary.free_quota.remaining, 950)
+        self.assertEqual(summary.free_quota.source, "config")
+        self.assertEqual(summary.daily_usage.free_requests, 50)
+        self.assertAlmostEqual(summary.daily_usage.spending, 0.25)
+
 
 class TestQuotaWarningLevel(unittest.TestCase):
     """Tests for quota warning thresholds."""
@@ -641,6 +659,18 @@ class TestQuotaWarningLevel(unittest.TestCase):
     def test_zero_limit(self):
         self.assertIsNone(get_quota_warning_level(0, 0))
 
+    def test_negative_limit(self):
+        self.assertIsNone(get_quota_warning_level(0, -1))
+        self.assertIsNone(get_quota_warning_level(50, -100))
+
+    def test_huge_integer_limits_do_not_overflow(self):
+        self.assertEqual(
+            get_quota_warning_level(8 * 10 ** 500, 10 ** 501), "warning")
+        self.assertEqual(
+            get_quota_warning_level(9 * 10 ** 500, 10 ** 501), "critical")
+        self.assertEqual(
+            get_quota_warning_level(10 ** 501, 10 ** 500), "exhausted")
+
     def test_fifty_limit(self):
         # 80% of 50 = 40, 90% = 45
         self.assertIsNone(get_quota_warning_level(39, 50))
@@ -657,6 +687,10 @@ class TestFormatCurrency(unittest.TestCase):
         self.assertEqual(format_currency(1.5), "$1.50")
         self.assertEqual(format_currency(25.75), "$25.75")
         self.assertEqual(format_currency(0.001), "$0.00")
+
+    def test_non_finite_values_do_not_leak_into_display(self):
+        for value in (float("inf"), float("-inf"), float("nan"), 10 ** 500):
+            self.assertEqual(format_currency(value), "$0.00")
 
 
 class TestParseRateLimitHeaders(unittest.TestCase):
@@ -715,6 +749,18 @@ class TestParseRateLimitHeaders(unittest.TestCase):
         self.assertGreaterEqual(rl.retry_after, 25)
         self.assertLessEqual(rl.retry_after, 35)
 
+    def test_negative_retry_after_is_clamped(self):
+        self.assertEqual(
+            parse_rate_limit_headers({"Retry-After": "-5"}).retry_after, 0)
+
+    def test_negative_limit_and_remaining_are_clamped(self):
+        rl = parse_rate_limit_headers({
+            "X-RateLimit-Limit": "-5",
+            "X-RateLimit-Remaining": "-2",
+        })
+        self.assertEqual(rl.limit, 0)
+        self.assertEqual(rl.remaining, 0)
+
 
 class TestEdgeCases(unittest.TestCase):
     """Edge case tests for robustness."""
@@ -762,6 +808,15 @@ class TestEdgeCases(unittest.TestCase):
         self.assertEqual(usage.total_requests, 999999999)
         self.assertEqual(usage.spending, 9999.99)
 
+    def test_quota_percentage_handles_huge_and_non_positive_limits(self):
+        self.assertEqual(
+            FreeModelQuota(limit=0, used=1, remaining=0).percentage, 0.0)
+        self.assertEqual(
+            FreeModelQuota(limit=-1, used=1, remaining=0).percentage, 0.0)
+        value = FreeModelQuota(
+            limit=1, used=10 ** 500, remaining=0).percentage
+        self.assertEqual(value, 100.0)
+
 
 class TestMalformedKeyData(unittest.TestCase):
     """Server-supplied key data must never raise while parsing."""
@@ -795,6 +850,111 @@ class TestMalformedKeyData(unittest.TestCase):
         info = self._parse_one({"hash": "h", "usage_daily": 10 ** 500})
         self.assertEqual(info.usage_daily, 0.0)
 
+    def test_non_finite_usage_is_rejected(self):
+        for literal in (float("inf"), float("-inf"), float("nan")):
+            info = self._parse_one({"hash": "h", "usage_daily": literal})
+            self.assertEqual(info.usage_daily, 0.0)
+
+    def test_boolean_usage_is_rejected(self):
+        info = self._parse_one({"hash": "h", "usage_daily": True})
+        self.assertEqual(info.usage_daily, 0.0)
+        info = self._parse_one(
+            {"hash": "h", "free_model_daily_requests": {
+                "limit": True, "remaining": True, "used": True}})
+        self.assertEqual(info.free_model_limit, 0)
+        self.assertEqual(info.free_model_remaining, 0)
+        self.assertEqual(info.free_model_used, 0)
+
+    def test_negative_counts_and_spending_are_clamped(self):
+        info = self._parse_one({
+            "hash": "h",
+            "usage_daily": -2.5,
+            "usage": -9,
+            "free_model_daily_requests": {
+                "limit": -10, "remaining": -1, "used": -40},
+            "limit": -100,
+            "limit_remaining": -25,
+        })
+        self.assertEqual(info.free_model_limit, 0)
+        self.assertEqual(info.free_model_remaining, 0)
+        self.assertEqual(info.free_model_used, 0)
+        self.assertEqual(info.usage_daily, 0.0)
+        self.assertEqual(info.usage_total, 0.0)
+        self.assertEqual(info.limit, 0.0)
+        self.assertEqual(info.limit_remaining, 0.0)
+
+    def test_numeric_strings_are_parsed(self):
+        info = self._parse_one({
+            "hash": "h",
+            "usage_daily": "3.9",
+            "free_model_daily_requests": {"limit": "10.9"},
+            "limit": "29.50",
+        })
+        self.assertEqual(info.free_model_limit, 10)
+        self.assertEqual(info.usage_daily, 3.9)
+        self.assertEqual(info.limit, 29.5)
+
+    def test_flags_are_parsed_strictly(self):
+        false_info = self._parse_one({
+            "hash": "h",
+            "disabled": "false",
+            "is_management_key": "FALSE",
+            "is_provisioning_key": 0,
+            "is_free_tier": "no",
+        })
+        self.assertFalse(false_info.disabled)
+        self.assertFalse(false_info.is_management_key)
+        self.assertFalse(false_info.is_provisioning_key)
+        self.assertFalse(false_info.is_free_tier)
+
+        true_info = self._parse_one({
+            "hash": "h",
+            "disabled": "true",
+            "is_management_key": True,
+        })
+        self.assertTrue(true_info.disabled)
+        self.assertTrue(true_info.is_management_key)
+
+    def test_malformed_account_limit_becomes_none(self):
+        info = self._parse_one({
+            "hash": "h", "limit": "not-a-number", "limit_remaining": {}})
+        self.assertIsNone(info.limit)
+        self.assertIsNone(info.limit_remaining)
+
+    def test_non_string_identity_fields_are_rejected(self):
+        self.assertEqual(parse_keys_response({"data": [{
+            "hash": 123,
+            "label": ["x"],
+            "name": {"a": 1},
+        }]}), [])
+
+        info = self._parse_one({
+            "hash": "h",
+            "label": ["x"],
+            "name": {"a": 1},
+        })
+        self.assertEqual(info.hash, "h")
+        self.assertEqual(info.label, "")
+        self.assertEqual(info.name, "")
+
+        fallback = self._parse_one({
+            "hash": 123,
+            "label": ["x"],
+            "name": "fallback-name",
+        })
+        self.assertEqual(fallback.hash, "fallback-name")
+        self.assertEqual(fallback.label, "fallback-name")
+        self.assertEqual(fallback.name, "fallback-name")
+
+        label_fallback = self._parse_one({
+            "hash": {"nested": True},
+            "label": "fallback-label",
+            "name": 42,
+        })
+        self.assertEqual(label_fallback.hash, "fallback-label")
+        self.assertEqual(label_fallback.label, "fallback-label")
+        self.assertEqual(label_fallback.name, "")
+
     def test_null_free_model_daily_requests(self):
         info = self._parse_one({"hash": "h", "free_model_daily_requests": None})
         self.assertEqual(info.free_model_limit, 0)
@@ -805,15 +965,57 @@ class TestSafeParsers(unittest.TestCase):
 
     def test_safe_int_hostile(self):
         from ortracker.usage import _safe_int
-        for value in (None, {}, [], "abc", object()):
+        for value in (
+            None, {}, [], "abc", object(),
+            True, False, float("inf"), float("-inf"), float("nan"),
+        ):
             self.assertEqual(_safe_int(value), 0)
-        # bool is an int subclass; True -> 1 is correct, not a failure
-        self.assertEqual(_safe_int(True), 1)
+        for value in (-1, -2.5, "-3.9"):
+            self.assertEqual(_safe_int(value), 0)
+        self.assertEqual(_safe_int("3.9"), 3)
+        self.assertEqual(_safe_int(4.8), 4)
+        self.assertEqual(_safe_int("1e3"), 1000)
 
     def test_safe_float_hostile(self):
         from ortracker.usage import _safe_float
-        for value in (None, {}, [], "abc", object(), 10 ** 500):
+        for value in (
+            None, {}, [], "abc", object(), 10 ** 500,
+            True, False, float("inf"), float("-inf"), float("nan"),
+            "inf", "nan", "-4.2",
+        ):
             self.assertEqual(_safe_float(value), 0.0)
+        self.assertEqual(_safe_float("3.9"), 3.9)
+        self.assertEqual(_safe_float(2), 2.0)
+
+    def test_aggregate_ignores_non_finite_and_negative_values(self):
+        items = [{
+            "date": "2025-01-15",
+            "model": "openai/gpt-4o:free",
+            "requests": float("inf"),
+            "usage": float("inf"),
+            "byok_usage_inference": float("nan"),
+            "prompt_tokens": -10,
+            "completion_tokens": float("-inf"),
+            "reasoning_tokens": True,
+            "cached_tokens": "not-a-number",
+        }, {
+            "date": "2025-01-15",
+            "model": "openai/gpt-4o:free",
+            "requests": 5,
+            "usage": -1,
+            "byok_usage_inference": -2,
+            "prompt_tokens": 4,
+            "completion_tokens": 3,
+        }]
+        usage = aggregate_daily_usage(items, "2025-01-15")
+        self.assertEqual(usage.free_requests, 5)
+        self.assertEqual(usage.total_requests, 5)
+        self.assertEqual(usage.prompt_tokens, 4)
+        self.assertEqual(usage.completion_tokens, 3)
+        self.assertEqual(usage.reasoning_tokens, 0)
+        self.assertEqual(usage.cached_tokens, 0)
+        self.assertEqual(usage.spending, 0.0)
+        self.assertEqual(usage.byok_spending, 0.0)
 
     def test_rate_limit_reset_overflow_contained(self):
         """fromtimestamp('1e30') raises OverflowError, not ValueError."""

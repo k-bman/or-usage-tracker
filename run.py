@@ -99,7 +99,7 @@ except ImportError as exc:
 if _here not in sys.path:
     sys.path.insert(0, _here)
 
-from ortracker.gui import run
+from ortracker.gui import run  # noqa: E402
 
 if __name__ == "__main__":
     run()

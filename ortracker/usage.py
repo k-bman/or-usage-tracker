@@ -7,6 +7,7 @@ This module contains all the non-GUI logic for:
 - Handling timezone/date-boundary cases correctly
 """
 
+import math
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Dict, List, Optional
@@ -83,13 +84,14 @@ def parse_keys_response(data: Any) -> List[ApiKeyInfo]:
 
 def _parse_single_key(item: Dict[str, Any]) -> Optional[ApiKeyInfo]:
     """Parse a single key object from the keys list response."""
-    key_hash = item.get("hash")
+    key_hash = _safe_str(item.get("hash"))
+    label = _safe_str(item.get("label"))
+    name = _safe_str(item.get("name"))
     if not key_hash:
         # Older API versions might use 'name' as primary identifier; still try
-        label = item.get("name") or item.get("label") or ""
-        if not label:
+        key_hash = name or label
+        if not key_hash:
             return None
-        key_hash = label
 
     fdmr = item.get("free_model_daily_requests")
     if not isinstance(fdmr, dict):
@@ -97,19 +99,19 @@ def _parse_single_key(item: Dict[str, Any]) -> Optional[ApiKeyInfo]:
 
     return ApiKeyInfo(
         hash=key_hash,
-        label=item.get("label", "") or item.get("name", ""),
-        name=item.get("name", ""),
-        disabled=bool(item.get("disabled", False)),
-        is_management_key=bool(item.get("is_management_key", False)),
-        is_provisioning_key=bool(item.get("is_provisioning_key", False)),
-        is_free_tier=bool(item.get("is_free_tier", False)),
+        label=label or name,
+        name=name,
+        disabled=_parse_bool(item.get("disabled")),
+        is_management_key=_parse_bool(item.get("is_management_key")),
+        is_provisioning_key=_parse_bool(item.get("is_provisioning_key")),
+        is_free_tier=_parse_bool(item.get("is_free_tier")),
         free_model_limit=_safe_int(fdmr.get("limit")),
         free_model_remaining=_safe_int(fdmr.get("remaining")),
         free_model_used=_safe_int(fdmr.get("used")),
         usage_daily=_safe_float(item.get("usage_daily")),
         usage_total=_safe_float(item.get("usage")),
-        limit=item.get("limit"),
-        limit_remaining=item.get("limit_remaining"),
+        limit=_safe_optional_float(item.get("limit")),
+        limit_remaining=_safe_optional_float(item.get("limit_remaining")),
     )
 
 
@@ -265,6 +267,11 @@ def build_usage_summary(
                 total_requests=total_free_used,
                 spending=sum(k.usage_daily for k in regular_keys),
             )
+            if quota_source == "config":
+                # Keep the quota card consistent with the key-level daily
+                # count when the API did not report a positive free limit.
+                free_used = total_free_used
+                free_remaining = free_limit - free_used
 
     free_quota = FreeModelQuota(
         limit=free_limit,
@@ -296,21 +303,20 @@ def get_quota_warning_level(used: int, limit: int) -> Optional[str]:
     Returns ``"warning"`` at 80%, ``"critical"`` at 90%, and ``"exhausted"``
     at 100% (or beyond). Returns ``None`` if below 80%.
     """
-    if limit == 0:
+    if limit <= 0:
         return None
-    pct = (used / limit) * 100
     if used >= limit:
         return "exhausted"
-    if pct >= 90:
+    if used * 100 >= limit * 90:
         return "critical"
-    if pct >= 80:
+    if used * 100 >= limit * 80:
         return "warning"
     return None
 
 
 def format_currency(amount: float) -> str:
     """Format a USD amount for display."""
-    return f"${amount:.2f}"
+    return f"${_safe_float(amount, minimum=None):.2f}"
 
 
 def parse_rate_limit_headers(headers: Dict[str, str]) -> RateLimitInfo:
@@ -318,7 +324,7 @@ def parse_rate_limit_headers(headers: Dict[str, str]) -> RateLimitInfo:
 
     OpenRouter (and many APIs) return rate limit info via headers like
     ``X-RateLimit-Limit``, ``X-RateLimit-Remaining``, ``X-RateLimit-Reset``,
-    and ``Retry-After``.
+    and ``Retry-After``. Negative numeric values are clamped to zero.
     """
     info = RateLimitInfo()
     # HTTP header names are case-insensitive; normalize so any casing works
@@ -330,12 +336,12 @@ def parse_rate_limit_headers(headers: Dict[str, str]) -> RateLimitInfo:
     if limit:
         parsed = _try_int(limit)
         if parsed is not None:
-            info.limit = parsed
+            info.limit = max(0, parsed)
     remaining = lowered.get("x-ratelimit-remaining")
     if remaining:
         parsed = _try_int(remaining)
         if parsed is not None:
-            info.remaining = parsed
+            info.remaining = max(0, parsed)
     reset = lowered.get("x-ratelimit-reset")
     if reset:
         try:
@@ -347,7 +353,7 @@ def parse_rate_limit_headers(headers: Dict[str, str]) -> RateLimitInfo:
     if retry_after:
         parsed = _try_int(retry_after)
         if parsed is not None:
-            info.retry_after = parsed
+            info.retry_after = max(0, parsed)
         else:
             try:
                 retry_dt = parsedate_to_datetime(str(retry_after))
@@ -362,31 +368,110 @@ def parse_rate_limit_headers(headers: Dict[str, str]) -> RateLimitInfo:
 
 # --- helpers ---
 
-def _safe_int(value: Any, default: int = 0) -> int:
-    """Safely convert a value to int, returning default on failure."""
-    if value is None:
-        return default
-    try:
-        return int(value)
-    except (ValueError, TypeError):
-        return default
+def _safe_str(value: Any) -> str:
+    """Return strings unchanged and coerce any other type to ``""``."""
+    return value if isinstance(value, str) else ""
 
 
-def _safe_float(value: Any, default: float = 0.0) -> float:
-    """Safely convert a value to float, returning default on failure."""
+def _parse_bool(value: Any, default: bool = False) -> bool:
+    """Parse a boolean API flag without truthiness surprises.
+
+    Strings are accepted only for the canonical JSON-like spellings
+    ``"true"`` and ``"false"``. Everything else falls back to ``default`` so
+    malformed data such as ``"false"`` never becomes truthy by accident.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized == "true":
+            return True
+        if normalized == "false":
+            return False
+    return default
+
+
+def _coerce_number(
+    value: Any,
+    *,
+    integer: bool,
+    default: Any,
+    minimum: Optional[float] = None,
+) -> Any:
+    """Coerce API numbers safely, rejecting booleans and non-finite values."""
+    if value is None or isinstance(value, bool):
+        return default
+
+    if isinstance(value, int):
+        number = value
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            return default
+        number = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return default
+        try:
+            if integer:
+                try:
+                    number = int(text)
+                except ValueError:
+                    number = float(text)
+            else:
+                number = float(text)
+        except (ValueError, OverflowError):
+            return default
+        if isinstance(number, float) and not math.isfinite(number):
+            return default
+    else:
+        return default
+
+    if integer:
+        try:
+            number = int(number)
+        except (ValueError, OverflowError):
+            return default
+    else:
+        try:
+            number = float(number)
+        except (ValueError, OverflowError):
+            return default
+        if not math.isfinite(number):
+            return default
+
+    if minimum is not None and number < minimum:
+        number = minimum
+    if not integer and number == 0:
+        number = 0.0
+    return number
+
+
+def _safe_int(value: Any, default: int = 0, *, minimum: Optional[int] = 0) -> int:
+    """Safely convert a value to a non-negative int, or ``default``."""
+    return _coerce_number(
+        value, integer=True, default=default, minimum=minimum)
+
+
+def _safe_float(
+    value: Any,
+    default: float = 0.0,
+    *,
+    minimum: Optional[float] = 0.0,
+) -> float:
+    """Safely convert a value to a non-negative finite float, or ``default``."""
+    return _coerce_number(
+        value, integer=False, default=default, minimum=minimum)
+
+
+def _safe_optional_float(value: Any) -> Optional[float]:
+    """Convert an optional monetary limit, rejecting malformed values."""
     if value is None:
-        return default
-    try:
-        return float(value)
-    except (ValueError, TypeError, OverflowError):
-        return default
+        return None
+    result = _safe_float(value, default=None, minimum=0.0)
+    return result if isinstance(result, (int, float)) else None
 
 
 def _try_int(value: Any) -> Optional[int]:
-    """Safely convert a value to int, returning None on failure."""
-    if value is None:
-        return None
-    try:
-        return int(value)
-    except (ValueError, TypeError):
-        return None
+    """Convert a rate-limit header to a non-negative int, or ``None``."""
+    return _safe_int(value, default=None, minimum=0)

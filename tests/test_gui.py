@@ -4,15 +4,20 @@ Uses pytest-qt to create and interact with widgets in an offscreen
 Qt environment so tests are deterministic and headless.
 """
 
+import os
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 from unittest.mock import Mock
-from PySide6.QtWidgets import QApplication
-from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QApplication, QDialog
+from PySide6.QtCore import QRect, QSettings
 from PySide6.QtGui import QColor
 
 from ortracker.app_state import AppState
 from ortracker.config import Config
-from ortracker.gui import MainWindow, SettingsDialog, QuotaApplication, _apply_dark_theme
+from ortracker.gui import MainWindow, SettingsDialog, _apply_dark_theme
 from ortracker.models import FreeModelQuota, DailyUsage, UsageSummary
 
 
@@ -510,13 +515,13 @@ class TestSettingsDialog:
         assert dialog._track_free_switch.isChecked() is False
 
     def test_apply_saves_track_free_setting(
-        self, main_window, state, tmp_path, monkeypatch
+        self, main_window, state, tmp_path
     ):
         state._config._path = tmp_path / "config.json"
-        monkeypatch.setattr(state, "update_config_and_restart", lambda: None)
         dialog = SettingsDialog(main_window, state)
         dialog._track_free_switch.setChecked(False)
         dialog._on_apply()
+        state._stop_auto_refresh()
         assert state.config.track_free_requests is False
         assert Config(path=tmp_path / "config.json").load().track_free_requests is False
 
@@ -539,6 +544,82 @@ class TestSettingsDialog:
         dialog._on_cancel()
         assert state._config.dark_theme is True
         _apply_dark_theme(True)
+
+    def test_apply_preserves_sub_minute_interval_when_unchanged(
+        self, main_window, state, tmp_path
+    ):
+        state._config._path = tmp_path / "config.json"
+        state._config.refresh_interval_ms = 90000
+        dialog = SettingsDialog(main_window, state)
+        assert dialog._interval_spin.value() == 2
+        dialog._dark_switch.setChecked(not state._config.dark_theme)
+        dialog._on_apply()
+        state._stop_auto_refresh()
+        assert state._config.refresh_interval_ms == 90000
+        assert dialog.result() == QDialog.DialogCode.Accepted
+        assert Config(path=tmp_path / "config.json").load().refresh_interval_ms == 90000
+
+    def test_apply_writes_changed_interval(self, main_window, state, tmp_path):
+        state._config._path = tmp_path / "config.json"
+        dialog = SettingsDialog(main_window, state)
+        dialog._interval_spin.setValue(3)
+        dialog._on_apply()
+        state._stop_auto_refresh()
+        assert state._config.refresh_interval_ms == 180000
+
+    def test_appearance_only_apply_does_not_refresh(
+        self, main_window, state, tmp_path, monkeypatch
+    ):
+        state._config._path = tmp_path / "config.json"
+        refresh = Mock()
+        monkeypatch.setattr(state, "refresh", refresh)
+        dialog = SettingsDialog(main_window, state)
+        dialog._dark_switch.setChecked(not state._config.dark_theme)
+        dialog._on_apply()
+        state._stop_auto_refresh()
+        refresh.assert_not_called()
+
+    def test_failed_key_save_blocks_apply(
+        self, main_window, state, tmp_path, monkeypatch
+    ):
+        state._config._path = tmp_path / "config.json"
+        monkeypatch.setattr(state, "save_api_key", Mock(return_value=False))
+        state._status_message = "Failed to save API key: locked"
+        dialog = SettingsDialog(main_window, state)
+        dialog._key_entry.setText("sk-or-v1-secret")
+        dialog._track_free_switch.setChecked(False)
+        dialog._on_apply()
+        assert dialog.result() != QDialog.DialogCode.Accepted
+        assert state.config.track_free_requests is True
+        assert not (tmp_path / "config.json").exists()
+        assert "Failed" in dialog._key_status_label.text()
+        assert dialog._key_entry.text() == "sk-or-v1-secret"
+
+    def test_save_key_routes_through_state(
+        self, settings_dialog, state, monkeypatch
+    ):
+        save = Mock(return_value=True)
+        refresh = Mock()
+        monkeypatch.setattr(state, "save_api_key", save)
+        monkeypatch.setattr(state, "refresh", refresh)
+        monkeypatch.setattr("ortracker.gui.has_api_key", lambda: True)
+        settings_dialog._key_entry.setText("  sk-or-v1-new  ")
+        settings_dialog._on_save_key()
+        save.assert_called_once_with("sk-or-v1-new")
+        refresh.assert_not_called()
+        assert settings_dialog._key_entry.text() == ""
+
+    def test_clear_key_routes_through_state_once(self, settings_dialog, state):
+        remove = Mock()
+        original = state.remove_api_key
+        state.remove_api_key = remove
+        try:
+            settings_dialog._key_entry.setText("sk-or-v1-old")
+            settings_dialog._on_clear_key()
+        finally:
+            state.remove_api_key = original
+        remove.assert_called_once_with()
+        assert settings_dialog._key_entry.text() == ""
 
 
 class TestQuotaWarningColors:
@@ -586,6 +667,20 @@ class TestStateTransitions:
         from ortracker.app_state import AppStatus
         state._set_status(AppStatus.LOADING, "Loading...")
         assert main_window._stack.currentWidget() == main_window._loading_view
+
+    def test_loading_with_existing_summary_keeps_content(self, main_window, state):
+        from ortracker.app_state import AppStatus
+        summary = UsageSummary(
+            date="2024-01-15",
+            free_quota=FreeModelQuota(limit=1000, used=250, remaining=750),
+            daily_usage=DailyUsage(
+                date="2024-01-15", free_requests=250, total_requests=250),
+        )
+        state._summary = summary
+        state._set_status(AppStatus.LOADING, "Fetching usage data...")
+        assert main_window._stack.currentWidget() == main_window._content
+        assert not main_window._stale_warning.isHidden()
+        assert "Fetching usage data" in main_window._stale_warning.text()
 
     def test_no_credentials_state(self, main_window, state):
         from ortracker.app_state import AppStatus
@@ -778,6 +873,15 @@ class TestTrayPresentation:
         assert color == TRAY_COLOR_CRITICAL
         assert "error" in tooltip.lower()
 
+    def test_error_tooltip_includes_actual_message(self, app):
+        from ortracker.app_state import AppStatus
+        from ortracker.gui import _tray_presentation, TRAY_COLOR_CRITICAL
+
+        color, tooltip = _tray_presentation(
+            AppStatus.ERROR, None, error_message="connection refused")
+        assert color == TRAY_COLOR_CRITICAL
+        assert "connection refused" in tooltip
+
     def test_spending_included_in_tooltip(self, app):
         from ortracker.app_state import AppStatus
         from ortracker.gui import _tray_tooltip
@@ -947,3 +1051,221 @@ class TestLaunchVisibility:
 
         assert _should_show_window_on_launch(False, True) is True
         assert _should_show_window_on_launch(False, False) is True
+
+
+class TestGuiRobustness:
+    """Edge cases around Qt globals, app state, and cached rendering."""
+
+    def test_quota_ring_handles_missing_screen(self, app, monkeypatch):
+        from types import SimpleNamespace
+        from ortracker import gui
+
+        monkeypatch.setattr(
+            gui,
+            "QGuiApplication",
+            SimpleNamespace(
+                instance=lambda: object(),
+                primaryScreen=lambda: None,
+            ),
+        )
+        pixmap = gui._quota_ring_pixmap(22, "#ffffff")
+        assert not pixmap.isNull()
+        assert pixmap.devicePixelRatio() == 1.0
+
+    def test_dark_theme_does_not_create_application(self, app, monkeypatch):
+        from types import SimpleNamespace
+        from ortracker import gui
+
+        monkeypatch.setattr(
+            gui, "QApplication",
+            SimpleNamespace(instance=lambda: None),
+        )
+        gui._apply_dark_theme(True)
+        gui._apply_dark_theme(False)
+
+    def test_dispatcher_handles_missing_application(self, app, monkeypatch):
+        from types import SimpleNamespace
+        from ortracker import gui
+
+        monkeypatch.setattr(gui, "_dispatcher", None)
+        monkeypatch.setattr(
+            gui, "QApplication",
+            SimpleNamespace(instance=lambda: None),
+        )
+        dispatcher = gui._get_dispatcher()
+        assert dispatcher is not None
+        assert gui._get_dispatcher() is dispatcher
+
+    def test_tooltip_style_is_idempotent(self, app):
+        from ortracker.gui import _apply_tooltip_style
+
+        original = app.styleSheet()
+        app.setStyleSheet("")
+        try:
+            _apply_tooltip_style(app)
+            once = app.styleSheet()
+            _apply_tooltip_style(app)
+            assert app.styleSheet() == once
+            assert once.count("ortracker-tooltip-style") == 1
+        finally:
+            app.setStyleSheet(original)
+
+    def test_show_window_only_centers_on_first_show(self, app, monkeypatch):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from ortracker.gui import QuotaApplication
+
+        window = Mock()
+        window._geometry_restored = False
+        fake_app = SimpleNamespace(
+            _window=window,
+            _window_shown_once=False,
+            _center_main_window=Mock(),
+        )
+        with patch("ortracker.gui.QTimer.singleShot") as single_shot:
+            QuotaApplication.show_window(fake_app)
+            QuotaApplication.show_window(fake_app)
+        single_shot.assert_called_once()
+        assert window.show.call_count == 2
+
+    def test_centering_uses_window_own_screen(self, app, monkeypatch):
+        from types import SimpleNamespace
+        from ortracker.gui import QuotaApplication
+
+        screen = Mock()
+        screen.availableGeometry.return_value = QRect(100, 100, 800, 600)
+        window = Mock()
+        window.screen.return_value = screen
+        window.width.return_value = 400
+        window.height.return_value = 300
+        fake_app = SimpleNamespace(_window=window)
+        monkeypatch.setattr(
+            QApplication, "primaryScreen", staticmethod(lambda: None))
+        QuotaApplication._center_main_window(fake_app)
+        window.move.assert_called_once_with(299, 249)
+
+    def test_tray_pixmap_and_app_icon_are_cached(self, app, monkeypatch):
+        from ortracker import gui
+
+        first = gui._tray_pixmap("#123456")
+        second = gui._tray_pixmap("#123456")
+        assert first is second
+        monkeypatch.setattr(gui, "_device_pixel_ratio", lambda: 2.0)
+        third = gui._tray_pixmap("#123456")
+        assert third is not first
+        assert gui._app_icon() is gui._app_icon()
+
+    def test_show_usage_skips_unchanged_label_styles(self, main_window, monkeypatch):
+        summary = _summary()
+        main_window._show_usage(summary)
+        calls = []
+        monkeypatch.setattr(
+            main_window._quota_used_label,
+            "setStyleSheet",
+            lambda value: calls.append(value),
+        )
+        main_window._show_usage(summary)
+        assert calls == []
+
+        main_window._state.config.dark_theme = not (
+            main_window._state.config.dark_theme)
+        main_window._show_usage(summary)
+        assert len(calls) == 1
+
+    def test_window_geometry_is_restored_from_settings(
+        self, app, state, tmp_path
+    ):
+        settings_path = tmp_path / "settings.ini"
+        settings = QSettings(
+            str(settings_path), QSettings.Format.IniFormat)
+        first = MainWindow(app, state, settings=settings)
+        first.resize(500, 320)
+        first.move(123, 45)
+        first._save_geometry()
+        settings.sync()
+
+        second = MainWindow(app, state, settings=settings)
+        assert second._geometry_restored is True
+        assert second.width() == 500
+        assert second.height() == 320
+        first.close()
+        second.close()
+
+    def test_window_settings_default_to_app_config_dir(
+        self, app, tmp_path, monkeypatch
+    ):
+        from types import SimpleNamespace
+        from ortracker import gui
+
+        config_dir = tmp_path / "ortracker-config"
+        monkeypatch.setattr(gui, "default_config_dir", lambda: config_dir)
+        fake = SimpleNamespace(_settings=None, _settings_path=None)
+        settings = gui.QuotaApplication._get_settings(fake)
+        assert Path(settings.fileName()) == config_dir / "window.ini"
+        assert config_dir.is_dir()
+        assert fake._settings is settings
+
+    def test_window_settings_location_and_object_are_injectable(
+        self, app, tmp_path
+    ):
+        from types import SimpleNamespace
+        from ortracker import gui
+
+        custom_path = tmp_path / "custom" / "geometry.ini"
+        fake = SimpleNamespace(
+            _settings=None, _settings_path=custom_path)
+        settings = gui.QuotaApplication._get_settings(fake)
+        assert Path(settings.fileName()) == custom_path
+
+        injected = QSettings(
+            str(tmp_path / "injected.ini"), QSettings.Format.IniFormat)
+        fake2 = SimpleNamespace(
+            _settings=injected,
+            _settings_path=tmp_path / "unused" / "geometry.ini",
+        )
+        assert gui.QuotaApplication._get_settings(fake2) is injected
+        assert not (tmp_path / "unused").exists()
+
+    def test_quota_application_init_does_not_touch_settings_dirs(
+        self, tmp_path
+    ):
+        home = tmp_path / "home"
+        xdg_config = tmp_path / "xdg-config"
+        appdata = tmp_path / "appdata"
+        home.mkdir()
+        xdg_config.mkdir()
+        appdata.mkdir()
+
+        env = os.environ.copy()
+        env.update({
+            "HOME": str(home),
+            "USERPROFILE": str(home),
+            "XDG_CONFIG_HOME": str(xdg_config),
+            "APPDATA": str(appdata),
+            "LOCALAPPDATA": str(appdata),
+            "QT_QPA_PLATFORM": "offscreen",
+        })
+        repo_dir = Path(__file__).resolve().parent.parent
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "from ortracker.gui import QuotaApplication\n"
+                    "app = QuotaApplication([])\n"
+                    "assert app._settings is None\n"
+                    "print('INIT_OK')\n"
+                ),
+            ],
+            cwd=repo_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        assert "INIT_OK" in result.stdout
+        assert list(tmp_path.rglob("*.ini")) == []
+        assert not (xdg_config / "ortracker").exists()
+        assert not (appdata / "ortracker").exists()

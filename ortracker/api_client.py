@@ -6,9 +6,10 @@ API key and is used as the fallback when ``/keys`` is refused.
 """
 
 import json
-from datetime import datetime
-from typing import Any, Dict, Optional, Tuple
-from urllib.parse import urlencode, urlparse
+from typing import Any, Dict, Optional
+from urllib.parse import urlencode, urljoin, urlparse, urlunparse
+
+import requests
 
 from .models import RateLimitInfo
 from .usage import parse_rate_limit_headers
@@ -19,6 +20,43 @@ REQUEST_TIMEOUT = 30  # seconds
 MAX_RESPONSE_BYTES = 10 * 1024 * 1024  # 10 MB safety limit for response bodies
 STREAM_CHUNK_BYTES = 64 * 1024  # read granularity when enforcing the limit
 USER_AGENT = "ortracker/1.0 (desktop-monitor)"
+MAX_REDIRECTS = 5
+REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+
+def normalize_base_url(url: str) -> Optional[str]:
+    """Return a canonical OpenRouter HTTPS base URL, or ``None`` if invalid.
+
+    Only the documented ``/api/v1`` endpoint is accepted. The URL is rebuilt
+    from parsed components so ports, casing, dot segments, and percent-encoded
+    traversal cannot smuggle a different destination into the request path.
+    """
+    if not isinstance(url, str) or not url.strip():
+        return None
+    raw = url.strip()
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        return None
+    try:
+        parsed = urlparse(raw)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme.lower() != "https":
+        return None
+    if not hostname or hostname.lower() not in ALLOWED_HOSTS:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if parsed.query or parsed.fragment:
+        return None
+    if port not in (None, 443):
+        return None
+    if "\\" in parsed.path:
+        return None
+    if parsed.path.rstrip("/") != "/api/v1":
+        return None
+    return urlunparse(("https", hostname.lower(), "/api/v1", "", "", ""))
 
 
 def validate_base_url(url: str) -> str:
@@ -28,21 +66,34 @@ def validate_base_url(url: str) -> str:
     on an allowed host. This keeps the ``Authorization`` header from being
     sent to an attacker-controlled endpoint or in cleartext.
     """
-    if not isinstance(url, str) or not url:
-        return DEFAULT_BASE_URL
+    normalized = normalize_base_url(url)
+    return normalized if normalized is not None else DEFAULT_BASE_URL
+
+
+def _safe_redirect_url(current_url: str, location: Optional[str]) -> Optional[str]:
+    """Resolve a redirect only when it stays on an HTTPS OpenRouter host."""
+    if not isinstance(location, str) or not location.strip():
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in location):
+        return None
+    target = urljoin(current_url, location.strip())
     try:
-        parsed = urlparse(url.strip())
+        parsed = urlparse(target)
+        hostname = parsed.hostname
+        port = parsed.port
     except ValueError:
-        return DEFAULT_BASE_URL
-    if parsed.scheme != "https":
-        return DEFAULT_BASE_URL
-    if (parsed.hostname or "").lower() not in ALLOWED_HOSTS:
-        return DEFAULT_BASE_URL
+        return None
+    if parsed.scheme.lower() != "https":
+        return None
+    if not hostname or hostname.lower() not in ALLOWED_HOSTS:
+        return None
     if parsed.username is not None or parsed.password is not None:
-        return DEFAULT_BASE_URL
-    if parsed.query or parsed.fragment:
-        return DEFAULT_BASE_URL
-    return url.strip().rstrip("/")
+        return None
+    if port not in (None, 443):
+        return None
+    if "\\" in parsed.path:
+        return None
+    return target
 
 
 class OpenRouterError(Exception):
@@ -92,6 +143,17 @@ class OpenRouterClient:
         # an unvalidated value would send the key to an arbitrary host (and
         # ``http://`` would put it on the wire in cleartext).
         self._base_url = validate_base_url(base_url)
+        self._session = requests.Session()
+
+    def close(self) -> None:
+        """Close the underlying HTTP connection pool."""
+        self._session.close()
+
+    def __enter__(self) -> "OpenRouterClient":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
     def _build_headers(self, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
         headers = {
@@ -143,9 +205,17 @@ class OpenRouterClient:
         elif status_code == 429:
             raise RateLimitError(f"Rate limited: {message}", rate_limit or RateLimitInfo())
         elif status_code >= 500:
-            raise OpenRouterError(f"Server error ({status_code}): {message}", status_code=status_code)
+            raise OpenRouterError(
+                f"Server error ({status_code}): {message}",
+                status_code=status_code,
+                rate_limit=rate_limit,
+            )
         else:
-            raise OpenRouterError(f"API error ({status_code}): {message}", status_code=status_code)
+            raise OpenRouterError(
+                f"API error ({status_code}): {message}",
+                status_code=status_code,
+                rate_limit=rate_limit,
+            )
 
     def _make_request(self, method: str, path: str,
                       params: Optional[Dict[str, str]] = None,
@@ -187,7 +257,8 @@ class OpenRouterClient:
 
     def _make_request_requests(self, method: str, url: str,
                                body: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-        import requests
+        current_url = url
+        current_method = method
         try:
             kwargs = {
                 "headers": self._build_headers(),
@@ -197,23 +268,61 @@ class OpenRouterClient:
             }
             if body is not None:
                 kwargs["json"] = body
-            resp = requests.request(method, url, **kwargs)
-            try:
-                raw = self._read_capped(resp)
 
-                if resp.status_code != 200:
-                    self._handle_error(resp, resp.status_code, raw[:2000].decode("utf-8", "replace"))
-
-                if not raw:
-                    return {}
+            for redirect_count in range(MAX_REDIRECTS + 1):
+                resp = self._session.request(
+                    current_method, current_url, **kwargs)
                 try:
-                    return json.loads(raw)
-                except json.JSONDecodeError:
-                    raise OpenRouterError(
-                        f"Invalid JSON response from server: {raw[:200].decode('utf-8', 'replace')}"
-                    )
-            finally:
-                resp.close()
+                    if resp.status_code in REDIRECT_STATUSES:
+                        if redirect_count >= MAX_REDIRECTS:
+                            raise OpenRouterError(
+                                "Too many redirects from API server.",
+                                status_code=resp.status_code,
+                            )
+                        target = _safe_redirect_url(
+                            current_url, resp.headers.get("location"))
+                        if target is None:
+                            raise OpenRouterError(
+                                "Refusing unsafe redirect from API server.",
+                                status_code=resp.status_code,
+                                rate_limit=parse_rate_limit_headers(resp.headers),
+                            )
+                        if resp.status_code == 303 or (
+                            resp.status_code in (301, 302)
+                            and current_method.upper() == "POST"
+                        ):
+                            current_method = "GET"
+                            kwargs.pop("json", None)
+                        current_url = target
+                        continue
+
+                    raw = self._read_capped(resp)
+
+                    if resp.status_code != 200:
+                        self._handle_error(
+                            resp,
+                            resp.status_code,
+                            raw[:2000].decode("utf-8", "replace"),
+                        )
+
+                    if not raw:
+                        return {}
+                    try:
+                        parsed = json.loads(raw)
+                    except json.JSONDecodeError:
+                        raise OpenRouterError(
+                            "Invalid JSON response from server: "
+                            f"{raw[:200].decode('utf-8', 'replace')}"
+                        )
+                    if not isinstance(parsed, dict):
+                        raise OpenRouterError(
+                            "Invalid JSON response from server: expected an object."
+                        )
+                    return parsed
+                finally:
+                    resp.close()
+
+            raise OpenRouterError("Too many redirects from API server.")
         except requests.exceptions.ConnectionError:
             raise NetworkError("Network connection failed. Check your internet connection.")
         except requests.exceptions.Timeout:

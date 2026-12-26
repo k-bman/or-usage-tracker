@@ -20,7 +20,17 @@
 
 set -e
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Resolve the real script location so this also works through a symlink.
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE" ]; do
+    SOURCE_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+    SOURCE="$(readlink "$SOURCE")"
+    case "$SOURCE" in
+        /*) ;;
+        *) SOURCE="$SOURCE_DIR/$SOURCE" ;;
+    esac
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
 APP_DIR="$SCRIPT_DIR"
 VENV_DIR="$APP_DIR/.venv"
 VENV_PY="$VENV_DIR/bin/python"
@@ -145,7 +155,7 @@ echo "Python 3: $(python3 --version) ($(command -v python3))"
 # stale when a distribution renames or splits a package, and it answers the
 # only question that matters -- can the system interpreter run the app.
 system_python_has_deps() {
-    python3 -c "import PySide6, keyring, requests" 2>/dev/null
+    python3 -c "import PySide6.QtWidgets, keyring, requests" 2>/dev/null
 }
 
 if [ -n "$FORCED_MODE" ]; then
@@ -201,17 +211,28 @@ echo "Checking dependencies..."
 
 MISSING=()
 
-if "$PY" -c "import PySide6" 2>/dev/null; then
+record_missing() {
+    local dep="$1"
+    local existing
+    for existing in "${MISSING[@]}"; do
+        if [ "$existing" = "$dep" ]; then
+            return
+        fi
+    done
+    MISSING+=("$dep")
+}
+
+if "$PY" -c "import PySide6.QtWidgets" 2>/dev/null; then
     echo "  PySide6: OK"
 else
-    MISSING+=("PySide6")
+    record_missing "PySide6"
     echo "  PySide6: MISSING"
 fi
 
 if QT_VERSION="$("$PY" -c 'from PySide6.QtCore import qVersion; print(qVersion())' 2>/dev/null)"; then
     echo "  Qt runtime: OK (Qt $QT_VERSION)"
 else
-    MISSING+=("PySide6")
+    record_missing "PySide6"
     echo "  Qt runtime: MISSING"
 fi
 
@@ -240,14 +261,14 @@ if KEYRING_BACKEND="$("$PY" -c 'import keyring; b = keyring.get_keyring(); print
             ;;
     esac
 else
-    MISSING+=("keyring")
+    record_missing "keyring"
     echo "  keyring: MISSING"
 fi
 
 if "$PY" -c "import requests" 2>/dev/null; then
     echo "  requests: OK"
 else
-    MISSING+=("requests")
+    record_missing "requests"
     echo "  requests: MISSING"
 fi
 

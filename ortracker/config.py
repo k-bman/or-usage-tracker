@@ -9,8 +9,6 @@ import tempfile
 from pathlib import Path
 from typing import Mapping, Optional
 
-from .models import UsageSummary
-
 DEFAULT_FREE_LIMIT = 1000
 DEFAULT_REFRESH_INTERVAL_MS = 600000  # 10 minutes
 MIN_REFRESH_INTERVAL_MS = 1000
@@ -44,10 +42,6 @@ def default_config_dir(
     return Path(base) / APP_NAME
 
 
-CONFIG_DIR = default_config_dir()
-CONFIG_FILE = CONFIG_DIR / "config.json"
-
-
 def _coerce_bool(value):
     if isinstance(value, bool):
         return value
@@ -70,8 +64,14 @@ def _coerce_int(value, minimum=None, maximum=None):
     return ivalue
 
 
-def _coerce_str(value):
-    return value if isinstance(value, str) and value else None
+def _coerce_api_base_url(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    # Imported lazily to keep config independent of the HTTP client at import
+    # time while sharing the exact same URL rules.
+    from .api_client import normalize_base_url
+
+    return normalize_base_url(value)
 
 
 class Config:
@@ -89,7 +89,7 @@ class Config:
         FREE_LIMIT_KEY: lambda v: _coerce_int(v, minimum=0),
         REFRESH_INTERVAL_KEY: lambda v: _coerce_int(
             v, minimum=MIN_REFRESH_INTERVAL_MS, maximum=MAX_REFRESH_INTERVAL_MS),
-        API_BASE_URL_KEY: _coerce_str,
+        API_BASE_URL_KEY: _coerce_api_base_url,
         DARK_THEME_KEY: _coerce_bool,
         USE_24H_KEY: _coerce_bool,
         START_HIDDEN_KEY: _coerce_bool,
@@ -156,13 +156,18 @@ class Config:
                 os.unlink(tmp)
             raise
 
+    def _set_validated(self, key: str, value) -> None:
+        cleaned = self._VALIDATORS[key](value)
+        if cleaned is not None:
+            self._data[key] = cleaned
+
     @property
     def free_model_daily_limit(self) -> int:
         return self._data[self.FREE_LIMIT_KEY]
 
     @free_model_daily_limit.setter
     def free_model_daily_limit(self, value: int):
-        self._data[self.FREE_LIMIT_KEY] = value
+        self._set_validated(self.FREE_LIMIT_KEY, value)
 
     @property
     def refresh_interval_ms(self) -> int:
@@ -170,7 +175,7 @@ class Config:
 
     @refresh_interval_ms.setter
     def refresh_interval_ms(self, value: int):
-        self._data[self.REFRESH_INTERVAL_KEY] = value
+        self._set_validated(self.REFRESH_INTERVAL_KEY, value)
 
     @property
     def api_base_url(self) -> str:
@@ -178,7 +183,7 @@ class Config:
 
     @api_base_url.setter
     def api_base_url(self, value: str):
-        self._data[self.API_BASE_URL_KEY] = value
+        self._set_validated(self.API_BASE_URL_KEY, value)
 
     @property
     def dark_theme(self) -> bool:
@@ -186,7 +191,7 @@ class Config:
 
     @dark_theme.setter
     def dark_theme(self, value: bool):
-        self._data[self.DARK_THEME_KEY] = value
+        self._set_validated(self.DARK_THEME_KEY, value)
 
     @property
     def use_24h_clock(self) -> bool:
@@ -194,7 +199,7 @@ class Config:
 
     @use_24h_clock.setter
     def use_24h_clock(self, value: bool):
-        self._data[self.USE_24H_KEY] = value
+        self._set_validated(self.USE_24H_KEY, value)
 
     @property
     def start_hidden(self) -> bool:
@@ -203,7 +208,7 @@ class Config:
 
     @start_hidden.setter
     def start_hidden(self, value: bool):
-        self._data[self.START_HIDDEN_KEY] = value
+        self._set_validated(self.START_HIDDEN_KEY, value)
 
     @property
     def track_free_requests(self) -> bool:
@@ -212,7 +217,7 @@ class Config:
 
     @track_free_requests.setter
     def track_free_requests(self, value: bool):
-        self._data[self.TRACK_FREE_KEY] = value
+        self._set_validated(self.TRACK_FREE_KEY, value)
 
 
 def load_config() -> Config:

@@ -11,10 +11,10 @@ import stat
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
-from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 from ortracker.api_client import (
+    DEFAULT_BASE_URL,
     OpenRouterClient,
     OpenRouterError,
     AuthenticationError,
@@ -22,9 +22,9 @@ from ortracker.api_client import (
     RateLimitError,
     NetworkError,
     MAX_RESPONSE_BYTES,
+    validate_base_url,
 )
 from ortracker.usage import parse_rate_limit_headers
-from ortracker.models import RateLimitInfo
 from ortracker.config import Config
 
 
@@ -89,6 +89,18 @@ class TestErrorParsing(unittest.TestCase):
                 "Internal Server Error"
             )
         self.assertEqual(ctx.exception.status_code, 500)
+
+    def test_500_attaches_rate_limit_headers(self):
+        headers = {"Retry-After": "12", "X-RateLimit-Remaining": "0"}
+        with self.assertRaises(OpenRouterError) as ctx:
+            self.client._handle_error(
+                MagicMock(headers=headers),
+                503,
+                "Service Unavailable",
+            )
+        self.assertIsNotNone(ctx.exception.rate_limit)
+        self.assertEqual(ctx.exception.rate_limit.retry_after, 12)
+        self.assertEqual(ctx.exception.rate_limit.remaining, 0)
 
     def test_429_raises_rate_limit_error(self):
         headers = {"x-ratelimit-remaining": "0", "Retry-After": "60"}
@@ -189,7 +201,7 @@ class TestMockedApiCalls(unittest.TestCase):
     def test_get_activity_success(self, mock_request):
         mock_request.return_value = {"data": []}
         client = self._make_client()
-        result = client.get_activity("2025-01-15")
+        client.get_activity("2025-01-15")
         mock_request.assert_called_once_with(
             "GET", "/activity", params={"date": "2025-01-15"}
         )
@@ -223,6 +235,71 @@ class TestMockedApiCalls(unittest.TestCase):
         client = OpenRouterClient("test-key")
         with self.assertRaises(AuthenticationError):
             client.list_keys()
+
+
+class TestHttpTransport(unittest.TestCase):
+    """Response-shape, redirect, and connection-reuse behavior."""
+
+    @staticmethod
+    def _response(status=200, body=b"{}", headers=None):
+        resp = MagicMock()
+        resp.status_code = status
+        resp.headers = headers or {}
+        resp.iter_content = lambda chunk_size: iter([body] if body else [])
+        return resp
+
+    def test_non_object_json_response_is_rejected(self):
+        client = OpenRouterClient("test-key")
+        with patch.object(client, "_session") as session:
+            session.request.return_value = self._response(
+                body=b'["not", "an", "object"]')
+            with self.assertRaises(OpenRouterError):
+                client.get_current_key()
+        client.close()
+
+    def test_same_host_redirect_is_followed(self):
+        client = OpenRouterClient("test-key")
+        redirect = self._response(
+            status=301, headers={"location": "/api/v1/key"})
+        final = self._response(body=b'{"data": {"hash": "ok"}}')
+        with patch.object(client, "_session") as session:
+            session.request.side_effect = [redirect, final]
+            result = client.get_current_key()
+        self.assertEqual(result["data"]["hash"], "ok")
+        self.assertEqual(session.request.call_count, 2)
+        second_call = session.request.call_args_list[1]
+        self.assertEqual(
+            second_call.args[1], "https://openrouter.ai/api/v1/key")
+        redirect.close.assert_called_once()
+        final.close.assert_called_once()
+        client.close()
+
+    def test_cross_host_redirect_is_refused(self):
+        client = OpenRouterClient("test-key")
+        redirect = self._response(
+            status=302,
+            headers={"location": "https://evil.example/steal"},
+        )
+        with patch.object(client, "_session") as session:
+            session.request.return_value = redirect
+            with self.assertRaises(OpenRouterError):
+                client.list_keys()
+        self.assertEqual(session.request.call_count, 1)
+        self.assertFalse(session.request.call_args.kwargs["allow_redirects"])
+        client.close()
+
+    def test_client_reuses_one_session(self):
+        client = OpenRouterClient("test-key")
+        responses = [
+            self._response(body=b'{"data": []}'),
+            self._response(body=b'{"data": {}}'),
+        ]
+        with patch.object(client, "_session") as session:
+            session.request.side_effect = responses
+            client.list_keys()
+            client.get_credits()
+        self.assertEqual(session.request.call_count, 2)
+        client.close()
 
 
 class TestNoUrllibFallback(unittest.TestCase):
@@ -286,6 +363,22 @@ class TestSecurity(unittest.TestCase):
         ):
             client = OpenRouterClient("k", url)
             self.assertEqual(client._base_url, "https://openrouter.ai/api/v1")
+
+    def test_base_url_rejects_bad_ports_and_path_prefixes(self):
+        for url in (
+            "https://openrouter.ai:bad/api/v1",
+            "https://openrouter.ai:8443/api/v1",
+            "https://openrouter.ai/%2e%2e/admin",
+            "https://openrouter.ai/api/v1/../admin",
+            "https://openrouter.ai/proxy/api/v1",
+        ):
+            self.assertEqual(validate_base_url(url), DEFAULT_BASE_URL)
+
+    def test_base_url_is_canonicalized(self):
+        self.assertEqual(
+            validate_base_url("  HTTPS://OpenRouter.AI:443/api/v1/  "),
+            "https://openrouter.ai/api/v1",
+        )
 
     def test_oversized_chunked_body_rejected(self):
         """A chunked body with no content-length must still be capped."""

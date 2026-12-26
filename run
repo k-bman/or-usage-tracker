@@ -11,27 +11,43 @@
 
 set -e
 
-DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Resolve the real script location so this also works through a symlink.
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE" ]; do
+    SOURCE_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+    SOURCE="$(readlink "$SOURCE")"
+    case "$SOURCE" in
+        /*) ;;
+        *) SOURCE="$SOURCE_DIR/$SOURCE" ;;
+    esac
+done
+DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
 VENV_PY="$DIR/.venv/bin/python"
 
-if [ -x "$VENV_PY" ] && "$VENV_PY" -c "import PySide6" 2>/dev/null; then
+deps_ok() {
+    "$1" -c "import PySide6.QtWidgets, keyring, requests" >/dev/null 2>&1
+}
+
+if [ -x "$VENV_PY" ] && deps_ok "$VENV_PY"; then
     exec "$VENV_PY" "$DIR/run.py" "$@"
 fi
 
-if command -v python3 &>/dev/null && python3 -c "import PySide6" 2>/dev/null; then
+if command -v python3 &>/dev/null && deps_ok python3; then
     exec python3 "$DIR/run.py" "$@"
 fi
 
 if [ -x "$VENV_PY" ]; then
-    echo "The virtualenv at $DIR/.venv cannot import PySide6." >&2
+    echo "The virtualenv at $DIR/.venv cannot import all runtime dependencies." >&2
+    echo "Required: PySide6.QtWidgets, keyring, requests." >&2
     echo "Re-create it with:  $DIR/install.sh --venv" >&2
 else
-    echo "No usable PySide6 found." >&2
+    echo "No interpreter with all runtime dependencies found." >&2
+    echo "Required: PySide6.QtWidgets, keyring, requests." >&2
     echo ""
     echo "Install it with your package manager, for example:" >&2
-    echo "  sudo pacman -S --needed pyside6 python-keyring   # Arch" >&2
-    echo "  sudo dnf install python3-pyside6 python3-keyring # Fedora" >&2
-    echo "  sudo apt install python3-pyside6.qtwidgets python3-keyring" >&2
+    echo "  sudo pacman -S --needed pyside6 python-keyring python-requests   # Arch" >&2
+    echo "  sudo dnf install python3-pyside6 python3-keyring python3-requests # Fedora" >&2
+    echo "  sudo apt install python3-pyside6.qtwidgets python3-keyring python3-requests" >&2
     echo ""
     echo "Or let the installer fall back to a virtualenv:" >&2
     echo "  $DIR/install.sh --venv" >&2
