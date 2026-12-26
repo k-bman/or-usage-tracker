@@ -1,10 +1,12 @@
 # OR Usage Tracker
 
-A lightweight cross-platform desktop application for tracking your OpenRouter API usage and free request limits.
+A lightweight desktop application for Linux and Windows 10/11 that tracks your OpenRouter API usage and free request limits.
 
 Unofficial. Not affiliated with or endorsed by OpenRouter.
 
 ## Quick start
+
+### Linux
 
 ```bash
 git clone https://github.com/k-bman/or-usage-tracker.git
@@ -31,12 +33,31 @@ Then launch it — from the application menu, or:
 ortracker
 ```
 
-Open **Settings** (Ctrl+,) and paste your OpenRouter API key. Nothing else to
-configure; the key goes to your system keyring and is never written to the
-app's config file or logs.
-
 To remove it later: `./uninstall.sh` (add `--purge` to also delete the
 virtualenv, the config and, when you confirm the prompt, the stored API key).
+
+### Windows
+
+From PowerShell (requires Git for Windows):
+
+```powershell
+git clone https://github.com/k-bman/or-usage-tracker.git
+cd or-usage-tracker
+py -m venv .venv
+.\.venv\Scripts\python -m pip install --upgrade pip
+.\.venv\Scripts\python -m pip install -e .
+.\.venv\Scripts\ortracker.exe
+```
+
+This creates a project virtualenv and launches the app without a console
+window. See [Windows installation](#windows) for details and the optional
+standalone build, and [Windows uninstallation](#windows-uninstallation) to
+remove it later.
+
+After launching on either platform, open **Settings** (Ctrl+,) and paste your
+OpenRouter API key. Nothing else to configure; the key goes to your system
+credential store (GNOME Keyring / KWallet on Linux, Windows Credential
+Manager on Windows) and is never written to the app's config file or logs.
 
 ## Features
 
@@ -69,7 +90,8 @@ mode), so nothing is ever installed into your system Python.
 
 ### Windows
 
-From PowerShell in the project directory:
+Windows 10/11 with Python 3.10+ installed (including the `py` launcher) and
+PowerShell. From the project directory:
 
 ```powershell
 py -m venv .venv
@@ -571,6 +593,8 @@ Tests use mocked API responses — no real OpenRouter account or key is needed.
 
 ## Uninstallation
 
+### Linux
+
 ```bash
 ./uninstall.sh          # desktop entry, icon + ~/.local/bin launcher only
 ./uninstall.sh --purge  # everything the installer added
@@ -601,6 +625,22 @@ has the `keyring` module:
 # native mode
 python3 -c "import keyring; keyring.delete_password('ortracker', 'default')"
 ```
+
+### Windows uninstallation
+
+From PowerShell in the project directory, remove the stored API key (optional),
+then the virtualenv and configuration:
+
+```powershell
+.\.venv\Scripts\python -c "import keyring; keyring.delete_password('ortracker', 'default')"
+Remove-Item -Recurse -Force .venv
+Remove-Item -Recurse -Force "$env:APPDATA\ortracker"
+```
+
+If the virtualenv is already gone, remove the `ortracker` (or
+`default@ortracker`) entry from **Windows Credential Manager** instead. If you
+built the optional standalone executable, delete `dist\OR-Usage-Tracker` as
+well. Then delete the source directory if you no longer want it.
 
 ## Security notes
 
